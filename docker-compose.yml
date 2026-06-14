@@ -1,0 +1,52 @@
+services:
+  falkordb:
+    image: falkordb/falkordb:latest
+    container_name: graph-rag-falkordb
+    ports:
+      - "6380:6379"
+      - "3001:3000"
+    environment:
+      - ENCRYPTION_KEY=a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6abcd
+    volumes:
+      - falkordb-data:/var/lib/falkordb/data
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: graph-rag-backend
+    environment:
+      APP_NAME: graph-rag
+      FALKORDB_URL: redis://falkordb:6379/0
+      BACKEND_CORS_ORIGINS: "*"
+      USE_FALKORDB: "true"
+      UPLOADS_DIR: /app/data/uploads
+#      LLM_URL: https://api.openai.com/v1
+#      LLM_MODEL: o4-mini
+#      USE_LOCAL_LLM: false
+#      OPENAI_API_KEY:
+
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "8000:8000"
+    depends_on:
+      - falkordb
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: graph-rag-frontend
+    environment:
+      BACKEND_URL: http://graph-rag-backend:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      - backend
+
+volumes:
+  falkordb-data:
+
+
+
