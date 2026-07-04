@@ -1,3 +1,5 @@
+"""GraphRAG Studio — Streamlit frontend for the agentic GraphRAG backend."""
+
 import json
 import os
 from typing import Any
@@ -5,67 +7,64 @@ from uuid import uuid4
 
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 DEFAULT_BACKEND_URL = os.getenv("BACKEND_URL", "http://graph-rag-backend:8000")
-SUPPORTED_EXTENSIONS = ["csv", "json", "pdf", "epub", "azw3", "docx", "pptx", "xlsx", "md", "html", "xml"]
+FALLBACK_EXTENSIONS = [
+    "csv", "json", "pdf", "epub", "azw3", "docx", "pptx", "xlsx", "md", "html", "xml", "txt",
+]
 
-st.set_page_config(page_title="Agentic Graph Rag", page_icon="⚡", layout="wide")
+# Validated dark-surface categorical palette (fixed slot order — see docs).
+SERIES_COLORS = [
+    "#3987e5", "#199e70", "#c98500", "#008300",
+    "#9085e9", "#e66767", "#d55181", "#d95926",
+]
+OTHER_COLOR = "#898781"
+SURFACE_DARK = "#1a1a19"
+INK_SECONDARY = "#c3c2b7"
+EDGE_COLOR = "#4a4a46"
 
+st.set_page_config(
+    page_title="GraphRAG Studio",
+    page_icon="🕸️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-# --- Custom Premium CSS Styling ---
 st.markdown(
     """
     <style>
-    @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap');
-    
-    html, body, [class*="css"], .stApp {
-        font-family: 'Outfit', sans-serif !important;
+    /* Typography and spacing refinements */
+    h1, h2, h3 { letter-spacing: -0.02em; }
+    .block-container { padding-top: 2.2rem; }
+    section[data-testid="stSidebar"] { border-right: 1px solid rgba(255,255,255,0.08); }
+    div[data-testid="stMetric"] {
+        background: #1a1a19;
+        border: 1px solid rgba(255,255,255,0.08);
+        border-radius: 10px;
+        padding: 0.75rem 1rem;
     }
-    
-    /* Elegant Title and Gradient Headers */
-    .premium-title {
-        background: linear-gradient(90deg, #a855f7 0%, #3b82f6 50%, #10b981 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        font-size: 3rem;
-        font-weight: 700;
-        margin-bottom: 0px;
+    .app-badge {
+        display: inline-block;
+        font-size: 0.75rem;
+        font-weight: 600;
+        padding: 0.15rem 0.6rem;
+        border-radius: 999px;
+        border: 1px solid rgba(255,255,255,0.14);
+        color: #c3c2b7;
+        margin-right: 0.4rem;
     }
-    .premium-subtitle {
-        color: #94a3b8;
-        font-size: 1.1rem;
-        margin-top: 5px;
-        margin-bottom: 25px;
+    .legend-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        font-size: 0.8rem;
+        color: #c3c2b7;
+        margin-right: 1rem;
+        margin-bottom: 0.25rem;
     }
-    
-    /* Stylish containers and blocks */
-    div[data-testid="stSidebarUserContent"] {
-        padding-top: 1.5rem;
-    }
-    
-    /* Custom CSS styled buttons */
-    button[kind="primary"] {
-        background: linear-gradient(90deg, #a855f7 0%, #3b82f6 100%) !important;
-        border: none !important;
-        color: white !important;
-        font-weight: 600 !important;
-        box-shadow: 0 4px 14px 0 rgba(168, 85, 247, 0.4) !important;
-        transition: all 0.3s ease !important;
-    }
-    button[kind="primary"]:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 6px 20px 0 rgba(168, 85, 247, 0.6) !important;
-    }
-    
-    /* Code and detail views */
-    .stCodeBlock {
-        border-radius: 10px !important;
-        border: 1px solid rgba(255, 255, 255, 0.05) !important;
-    }
-    
-    /* Sidebar styling tweaks */
-    section[data-testid="stSidebar"] {
-        border-right: 1px solid rgba(255, 255, 255, 0.05);
+    .legend-swatch {
+        width: 10px; height: 10px; border-radius: 3px; display: inline-block;
     }
     </style>
     """,
@@ -73,288 +72,545 @@ st.markdown(
 )
 
 
+# ---------------------------------------------------------------------------
+# API helpers
+# ---------------------------------------------------------------------------
+
 def backend_url() -> str:
-    return st.session_state.get("backend_url", DEFAULT_BACKEND_URL)
+    return st.session_state.get("backend_url", DEFAULT_BACKEND_URL).rstrip("/")
 
 
-def api_get(path: str) -> requests.Response:
-    return requests.get(f"{backend_url().rstrip('/')}{path}", timeout=30)
+def api_get(path: str, timeout: int = 15) -> requests.Response:
+    return requests.get(f"{backend_url()}{path}", timeout=timeout)
 
 
-def api_post(path: str, **kwargs: Any) -> requests.Response:
-    return requests.post(f"{backend_url().rstrip('/')}{path}", timeout=120, **kwargs)
+def api_post(path: str, timeout: int = 300, **kwargs: Any) -> requests.Response:
+    return requests.post(f"{backend_url()}{path}", timeout=timeout, **kwargs)
+
+
+def fetch_json(path: str, default: Any = None) -> Any:
+    try:
+        response = api_get(path)
+        response.raise_for_status()
+        return response.json()
+    except Exception:
+        return default
 
 
 def init_state() -> None:
+    st.session_state.setdefault("backend_url", DEFAULT_BACKEND_URL)
     st.session_state.setdefault("messages", [])
     st.session_state.setdefault("last_graph", {"nodes": [], "edges": []})
-    st.session_state.setdefault("backend_url", DEFAULT_BACKEND_URL)
-    st.session_state.setdefault("use_local_llm", True)
-    st.session_state.setdefault("graph_name", "default")
+    st.session_state.setdefault("last_cypher", [])
+    st.session_state.setdefault("graph_name", "graph_rag")
     st.session_state.setdefault("session_id", str(uuid4()))
     st.session_state.setdefault("sessions", [])
+    st.session_state.setdefault("schema", None)
 
 
-def fetch_graphs() -> list[str]:
-    try:
-        res = api_get("/graphs")
-        res.raise_for_status()
-        graphs = res.json()
-        return graphs if graphs else ["default"]
-    except Exception:
-        return ["default"]
+def refresh_sessions() -> None:
+    st.session_state["sessions"] = fetch_json("/sessions", default=[]) or []
+
+
+def reset_chat(new_session: bool = True) -> None:
+    if new_session:
+        st.session_state["session_id"] = str(uuid4())
+    st.session_state["messages"] = []
+    st.session_state["last_graph"] = {"nodes": [], "edges": []}
+    st.session_state["last_cypher"] = []
 
 
 init_state()
 
-# --- Sidebar Controls ---
+
+# ---------------------------------------------------------------------------
+# Sidebar — connection, graph, sessions, ingestion
+# ---------------------------------------------------------------------------
+
 with st.sidebar:
-    st.markdown("###  Graph RAG Settings")
-    st.text_input("Backend URL", key="backend_url")
-    
-    # Show connection health status
-    try:
-        health = api_get("/health").json()
-        st.success(f"Connected: {health.get('datastore', 'backend')} mode")
-    except Exception as exc:
-        st.error(f"Backend offline: {exc}")
+    st.markdown("## GraphRAG Studio")
+    st.caption("Agentic knowledge-graph retrieval on FalkorDB")
+
+    health = fetch_json("/health")
+    config = fetch_json("/config", default={})
+    if health:
+        datastore = health.get("datastore", "unknown")
+        connected = health.get("datastore_connected", False)
+        icon = "🟢" if connected else "🟠"
+        st.markdown(
+            f'{icon} <span class="app-badge">store: {datastore}</span>'
+            f'<span class="app-badge">{config.get("llm_provider", "llm")} · '
+            f'{config.get("llm_model", "?")}</span>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.error("Backend unreachable")
+        with st.expander("Connection settings"):
+            st.text_input("Backend URL", key="backend_url")
+        st.stop()
+
+    with st.expander("Connection settings"):
+        st.text_input("Backend URL", key="backend_url")
 
     st.divider()
-    
-    # --- Multi-Tenant Graph Name Selector ---
-    st.markdown("### 🗄️ Graph Database")
-    existing_graphs = fetch_graphs()
-    if st.session_state.graph_name not in existing_graphs:
-        existing_graphs.append(st.session_state.graph_name)
-    
-    selected_graph = st.selectbox(
-        "Active Graph Store",
-        options=existing_graphs,
-        index=existing_graphs.index(st.session_state.graph_name) if st.session_state.graph_name in existing_graphs else 0
+
+    # --- Model selection ----------------------------------------------------
+    st.markdown("#### Model")
+    llm_state = fetch_json("/llm", default={}) or {}
+    provider_options = llm_state.get("supported_providers") or [
+        "ollama", "openai", "anthropic", "openai_compatible",
+    ]
+    active_provider = llm_state.get("provider", provider_options[0])
+    active_model = llm_state.get("model", "")
+
+    provider = st.selectbox(
+        "Provider",
+        options=provider_options,
+        index=provider_options.index(active_provider) if active_provider in provider_options else 0,
+        format_func=lambda p: {
+            "ollama": "Ollama (local)",
+            "openai": "OpenAI",
+            "anthropic": "Anthropic (Claude)",
+            "openai_compatible": "OpenAI-compatible (Groq, vLLM, …)",
+        }.get(p, p),
     )
-    if selected_graph != st.session_state.graph_name:
-        st.session_state.graph_name = selected_graph
-        st.session_state["schema"] = None  # Reset schema cache
-        st.rerun()
-        
-    # new_graph = st.text_input("Create new graph", value="", placeholder="enter_graph_name")
-    # if st.button("Add & Switch", use_container_width=True) and new_graph.strip():
-    #     st.session_state.graph_name = new_graph.strip()
-    #     st.session_state["schema"] = None  # Reset schema cache
-    #     st.toast(f"Active graph: {new_graph.strip()}", icon="🚀")
-    #     st.rerun()
+
+    api_key_input: str | None = None
+    base_url_input: str | None = None
+
+    if provider == "ollama":
+        ollama_models = llm_state.get("ollama_models") or []
+        if ollama_models:
+            model_index = (
+                ollama_models.index(active_model) if active_model in ollama_models else 0
+            )
+            model = st.selectbox("Model", options=ollama_models, index=model_index,
+                                 help="Models installed on your Ollama server.")
+        else:
+            model = st.text_input("Model", value=active_model or "llama3.1:8b")
+            st.caption("⚠ Could not list local models — is Ollama reachable from the backend?")
+        with st.expander("Advanced"):
+            base_url_input = st.text_input(
+                "Ollama URL",
+                value=llm_state.get("base_url") or "",
+                placeholder="http://host.docker.internal:11434",
+                help="From Docker, use host.docker.internal to reach Ollama on this machine.",
+            ) or None
+    else:
+        suggested = {
+            "openai": "gpt-4o-mini",
+            "anthropic": "claude-opus-4-8",
+            "openai_compatible": "",
+        }.get(provider, "")
+        model = st.text_input(
+            "Model",
+            value=active_model if provider == active_provider else suggested,
+        )
+        key_unchanged = provider == active_provider and llm_state.get("has_api_key")
+        api_key_input = st.text_input(
+            "API key",
+            type="password",
+            placeholder="unchanged" if key_unchanged else "required",
+        ) or None
+        if provider == "openai_compatible":
+            base_url_input = st.text_input(
+                "Base URL",
+                value=(llm_state.get("base_url") or "") if provider == active_provider else "",
+                placeholder="https://api.groq.com/openai/v1",
+            ) or None
+
+    switching = provider != active_provider or model != active_model
+    if st.button("Apply model", use_container_width=True,
+                 disabled=not model or (not switching and not api_key_input and not base_url_input)):
+        try:
+            response = api_post("/llm", timeout=30, json={
+                "provider": provider,
+                "model": model,
+                "api_key": api_key_input,
+                "base_url": base_url_input,
+            })
+            if response.status_code == 400:
+                st.error(response.json().get("detail", "Invalid model configuration"))
+            else:
+                response.raise_for_status()
+                st.success(f"Now using {provider} · {model}")
+                st.rerun()
+        except Exception as exc:
+            st.error(f"Could not switch model: {exc}")
 
     st.divider()
 
-    # --- Chat Sessions Manager ---
-    st.markdown("### 💬 Chat Sessions")
-    
-    def refresh_sessions():
-        try:
-            res = api_get("/sessions")
-            if res.status_code == 200:
-                st.session_state["sessions"] = res.json()
-        except Exception:
-            pass
+    # --- Graph selection --------------------------------------------------
+    st.markdown("#### Knowledge graph")
+    graphs = fetch_json("/graphs", default=[]) or []
+    if st.session_state["graph_name"] not in graphs:
+        graphs.append(st.session_state["graph_name"])
+    selected_graph = st.selectbox("Active graph", options=sorted(graphs),
+                                  index=sorted(graphs).index(st.session_state["graph_name"]))
+    if selected_graph != st.session_state["graph_name"]:
+        st.session_state["graph_name"] = selected_graph
+        st.session_state["schema"] = None
+        st.rerun()
 
+    with st.popover("New graph", use_container_width=True):
+        new_graph = st.text_input("Graph name", placeholder="my_new_graph")
+        if st.button("Create & switch", use_container_width=True) and new_graph.strip():
+            st.session_state["graph_name"] = new_graph.strip()
+            st.session_state["schema"] = None
+            st.rerun()
+
+    st.divider()
+
+    # --- Data ingestion ----------------------------------------------------
+    st.markdown("#### Ingest data")
+    supported = config.get("supported_extensions") or FALLBACK_EXTENSIONS
+    uploads = st.file_uploader(
+        "Upload files",
+        type=supported,
+        accept_multiple_files=True,
+        help="Tabular data (CSV/XLSX/JSON) becomes typed entity graphs; "
+             "documents are chunked with entity extraction.",
+    )
+    ingest_mode = st.selectbox(
+        "Pipeline",
+        options=["auto", "tabular", "document"],
+        help="auto: infer per file · tabular: schema-inferred entity graph · "
+             "document: chunks + extracted entities",
+    )
+    use_extraction = st.toggle(
+        "LLM enrichment",
+        value=bool(config.get("llm_extraction", True)),
+        help="Use the configured LLM for entity extraction and table-schema inference.",
+    )
+    if st.button("Ingest into graph", type="primary", use_container_width=True,
+                 disabled=not uploads):
+        payload = [
+            ("files", (u.name, u.getvalue(), u.type or "application/octet-stream"))
+            for u in uploads or []
+        ]
+        with st.status("Ingesting…", expanded=True) as status:
+            try:
+                response = api_post(
+                    f"/upload?graph_name={st.session_state['graph_name']}"
+                    f"&ingest_mode={ingest_mode}"
+                    f"&llm_extraction={str(use_extraction).lower()}",
+                    files=payload,
+                    timeout=600,
+                )
+                response.raise_for_status()
+                data = response.json()
+                for item in data.get("items", []):
+                    marker = {"ok": "✓", "skipped": "○"}.get(item["status"], "✗")
+                    st.write(f"{marker} **{item['filename']}** — {item['detail']}")
+                st.session_state["schema"] = None
+                status.update(
+                    label=f"Ingested {data.get('total_nodes', 0)} nodes, "
+                          f"{data.get('total_edges', 0)} edges",
+                    state="complete",
+                )
+            except Exception as exc:
+                st.error(f"Ingestion failed: {exc}")
+                status.update(label="Ingestion failed", state="error")
+
+    st.divider()
+
+    # --- Chat sessions ------------------------------------------------------
+    st.markdown("#### Conversations")
     if not st.session_state["sessions"]:
         refresh_sessions()
-
-    sessions_list = st.session_state["sessions"]
-    session_ids = [s["session_id"] for s in sessions_list]
-    session_titles = {s["session_id"]: s["title"] for s in sessions_list}
-
+    sessions = st.session_state["sessions"]
+    session_ids = [s["session_id"] for s in sessions]
+    titles = {s["session_id"]: s["title"] for s in sessions}
     if st.session_state["session_id"] not in session_ids:
-        session_ids.append(st.session_state["session_id"])
-        session_titles[st.session_state["session_id"]] = "Current Chat"
+        session_ids.insert(0, st.session_state["session_id"])
+        titles[st.session_state["session_id"]] = "Current chat"
 
-    selected_sess_id = st.selectbox(
-        "Select Conversation",
+    picked = st.selectbox(
+        "Session",
         options=session_ids,
-        format_func=lambda x: session_titles.get(x, f"Chat {x[:8]}"),
-        index=session_ids.index(st.session_state["session_id"])
+        format_func=lambda sid: titles.get(sid, f"Chat {sid[:8]}"),
+        index=session_ids.index(st.session_state["session_id"]),
+        label_visibility="collapsed",
     )
-
-    if selected_sess_id != st.session_state["session_id"]:
-        st.session_state["session_id"] = selected_sess_id
-        try:
-            msgs_res = api_get(f"/sessions/{selected_sess_id}/messages")
-            if msgs_res.status_code == 200:
-                st.session_state["messages"] = msgs_res.json()
-            else:
-                st.session_state["messages"] = []
-        except Exception:
-            st.session_state["messages"] = []
+    if picked != st.session_state["session_id"]:
+        st.session_state["session_id"] = picked
+        st.session_state["messages"] = fetch_json(f"/sessions/{picked}/messages", default=[]) or []
         st.session_state["last_graph"] = {"nodes": [], "edges": []}
+        st.session_state["last_cypher"] = []
         st.rerun()
 
-    cols = st.columns(2)
-    with cols[0]:
-        if st.button("New Chat", use_container_width=True):
-            st.session_state["session_id"] = str(uuid4())
-            st.session_state["messages"] = []
-            st.session_state["last_graph"] = {"nodes": [], "edges": []}
-            refresh_sessions()
-            st.rerun()
-    with cols[1]:
-        if st.button("Delete Chat", use_container_width=True):
-            try:
-                requests.delete(f"{backend_url().rstrip('/')}/sessions/{st.session_state['session_id']}", timeout=10)
-            except Exception:
-                pass
-            st.session_state["session_id"] = str(uuid4())
-            st.session_state["messages"] = []
-            st.session_state["last_graph"] = {"nodes": [], "edges": []}
-            refresh_sessions()
-            st.rerun()
+    col_new, col_del = st.columns(2)
+    if col_new.button("New", use_container_width=True):
+        reset_chat()
+        refresh_sessions()
+        st.rerun()
+    if col_del.button("Delete", use_container_width=True):
+        try:
+            requests.delete(
+                f"{backend_url()}/sessions/{st.session_state['session_id']}", timeout=10
+            )
+        except Exception:
+            pass
+        reset_chat()
+        refresh_sessions()
+        st.rerun()
 
     st.divider()
-    
-    # Ingestion Panel
-    # st.markdown("### 📥 Ingestion Configuration")
-    # st.toggle(
-    #     "Use local LLM for entity extraction",
-    #     key="use_local_llm",
-    #     help="Enable LLM-based entity and relationship extraction during ingestion (requires Ollama)",
-    # )
-    # uploads = st.file_uploader(
-    #     "Upload supported files",
-    #     type=SUPPORTED_EXTENSIONS,
-    #     accept_multiple_files=True,
-    #     help="Supported: CSV, JSON, PDF, EPUB, AZW3, DOCX, PPTX, XLSX, MD, HTML, XML",
-    # )
-    # if st.button("Send to backend", type="primary", use_container_width=True, disabled=not uploads):
-    #     files = []
-    #     for upload in uploads or []:
-    #         upload.seek(0)
-    #         files.append(("files", (upload.name, upload.getvalue(), upload.type or "application/octet-stream")))
-    #     if files:
-    #         with st.status("Ingesting documents...", expanded=True) as status:
-    #             try:
-    #                 upload_url = f"/upload?graph_name={st.session_state.graph_name}&use_local_llm={str(st.session_state.get('use_local_llm', True)).lower()}"
-    #                 response = api_post(upload_url, files=files)
-    #                 response.raise_for_status()
-    #                 data = response.json()
-    #                 for item in data.get("items", []):
-    #                     st.write(f"**{item['filename']}** — {item['status']}: {item['detail']}")
-    #                 st.toast(f"Ingested {data.get('total_nodes', 0)} nodes and {data.get('total_edges', 0)} edges", icon="✅")
-    #                 st.session_state["schema"] = None
-    #                 status.update(label="Ingestion complete", state="complete")
-    #             except Exception as exc:
-    #                 st.error(f"Ingestion failed: {exc}")
-    #                 status.update(label="Ingestion failed", state="error")
-    #
-    # st.divider()
-    if st.button("Refresh graph schema", use_container_width=True):
+    with st.expander("Danger zone"):
+        st.caption(f"Deletes every node and edge in **{st.session_state['graph_name']}**.")
+        confirm = st.checkbox("I understand this is irreversible")
+        if st.button("Clear graph", disabled=not confirm, use_container_width=True):
+            try:
+                requests.delete(
+                    f"{backend_url()}/graphs/{st.session_state['graph_name']}", timeout=30
+                )
+                st.session_state["schema"] = None
+                st.toast("Graph cleared")
+            except Exception as exc:
+                st.error(f"Failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Graph rendering
+# ---------------------------------------------------------------------------
+
+def label_color_map(labels: list[str]) -> dict[str, str]:
+    """Assign categorical slots to labels in fixed (sorted) order, never cycled."""
+    ordered = sorted(set(labels))
+    return {
+        label: SERIES_COLORS[i] if i < len(SERIES_COLORS) else OTHER_COLOR
+        for i, label in enumerate(ordered)
+    }
+
+
+def render_graph(graph: dict[str, Any], height: int = 620) -> None:
+    nodes = graph.get("nodes", [])
+    edges = graph.get("edges", [])
+    if not nodes:
+        st.info("No graph to display yet — ask the agent a question and the nodes it "
+                "retrieves will appear here.")
+        return
+
+    from pyvis.network import Network
+
+    colors = label_color_map([n.get("label", "Node") for n in nodes])
+    net = Network(
+        height=f"{height}px",
+        width="100%",
+        bgcolor=SURFACE_DARK,
+        font_color=INK_SECONDARY,
+        directed=True,
+        cdn_resources="in_line",
+    )
+    net.barnes_hut(gravity=-4000, central_gravity=0.25, spring_length=140)
+
+    node_ids = set()
+    for node in nodes:
+        node_id = str(node.get("id"))
+        props = node.get("properties", {}) or {}
+        label = node.get("label", "Node")
+        name = str(props.get("name") or props.get("title") or node_id)
+        tooltip_lines = [f"{label}"] + [
+            f"{k}: {v}" for k, v in list(props.items())[:12] if k not in {"content"}
+        ]
+        net.add_node(
+            node_id,
+            label=name[:28],
+            title="\n".join(tooltip_lines),
+            color=colors.get(label, OTHER_COLOR),
+            shape="dot",
+            size=16,
+            borderWidth=0,
+        )
+        node_ids.add(node_id)
+
+    for edge in edges:
+        source, target = str(edge.get("source")), str(edge.get("target"))
+        if source in node_ids and target in node_ids:
+            net.add_edge(
+                source,
+                target,
+                label=edge.get("type", ""),
+                color=EDGE_COLOR,
+                font={"size": 10, "color": INK_SECONDARY, "strokeWidth": 0},
+                arrows="to",
+                width=2,
+            )
+
+    components.html(net.generate_html(notebook=False), height=height + 10)
+
+    chips = "".join(
+        f'<span class="legend-chip"><span class="legend-swatch" '
+        f'style="background:{color}"></span>{label}</span>'
+        for label, color in label_color_map([n.get("label", "Node") for n in nodes]).items()
+    )
+    st.markdown(chips, unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+# Agent streaming
+# ---------------------------------------------------------------------------
+
+def stream_agent_response(prompt: str) -> str:
+    """Send a question, render the live agent trace, and return the final answer."""
+    final_answer = ""
+    cypher_queries: list[str] = []
+
+    with st.status("Agent working…", expanded=True) as status:
         try:
-            schema = api_get(f"/graph-schema?graph_name={st.session_state.graph_name}").json()
-            st.session_state["schema"] = schema
-            st.toast("Schema refreshed", icon="🧭")
+            response = api_post(
+                f"/query?graph_name={st.session_state['graph_name']}",
+                json={"question": prompt, "session_id": st.session_state["session_id"]},
+                stream=True,
+                timeout=600,
+            )
+            response.raise_for_status()
+
+            for line in response.iter_lines():
+                if not line:
+                    continue
+                text = line.decode("utf-8")
+                if not text.startswith("data: "):
+                    continue
+                event = json.loads(text[6:])
+                kind = event.get("type")
+
+                if kind == "thought":
+                    st.markdown(f"*{event.get('content', '')}*")
+                elif kind == "tool_start":
+                    name = event.get("name")
+                    tool_input = event.get("input", {}) or {}
+                    if name == "execute_cypher" and tool_input.get("query"):
+                        cypher_queries.append(tool_input["query"])
+                        st.code(tool_input["query"], language="cypher")
+                    else:
+                        st.caption(f"→ {name}")
+                elif kind == "tool_output":
+                    output = event.get("output")
+                    rows = len(output) if isinstance(output, list) else None
+                    st.caption(
+                        f"← {event.get('name')}"
+                        + (f" · {rows} row{'s' if rows != 1 else ''}" if rows is not None else "")
+                    )
+                elif kind == "final_answer":
+                    final_answer = event.get("content", "")
+                    status.update(label="Answer ready", state="complete", expanded=False)
+                elif kind == "graph":
+                    st.session_state["last_graph"] = event.get("content",
+                                                               {"nodes": [], "edges": []})
+                elif kind == "error":
+                    st.error(event.get("content", "Unknown error"))
+                    status.update(label="Agent failed", state="error")
         except Exception as exc:
-            st.error(f"Schema refresh failed: {exc}")
+            st.error(f"Query failed: {exc}")
+            status.update(label="Query failed", state="error")
+
+    st.session_state["last_cypher"] = cypher_queries
+    return final_answer
 
 
-# --- Main Application Layout ---
-st.markdown('<h1 class="premium-title">Agentic Graph Rag</h1>', unsafe_allow_html=True)
-st.markdown(
-    f'<p class="premium-subtitle">Dynamic GraphRAG ingestion & query interface. Active Graph: <b>{st.session_state.graph_name}</b></p>',
-    unsafe_allow_html=True,
+# ---------------------------------------------------------------------------
+# Main layout
+# ---------------------------------------------------------------------------
+
+st.markdown("# GraphRAG Studio")
+st.caption(
+    f"Ask questions in natural language — the agent plans Cypher against "
+    f"**{st.session_state['graph_name']}** and grounds every answer in the graph."
 )
 
-main_tab, schema_tab = st.tabs(["💬 Chat", "📋 Schema Explorer"])
+chat_tab, graph_tab, schema_tab = st.tabs(["Chat", "Graph view", "Schema"])
 
-with main_tab:
-    chat_col, preview_col = st.columns([0.7, 0.3], gap="large")
-    with chat_col:
-        messages_container = st.container(height=600)
-        with messages_container:
-            for message in st.session_state["messages"]:
-                with st.chat_message(message["role"]):
-                    st.markdown(message["content"])
-                    
-        prompt = st.chat_input("Ask about the ingested graph...")
-        if prompt:
-            st.session_state["messages"].append({"role": "user", "content": prompt})
-            with messages_container:
-                with st.chat_message("user"):
-                    st.markdown(prompt)
-                with st.chat_message("assistant"):
-                    with st.status("Agent thinking...", expanded=True) as status:
-                        try:
-                            # Stream response via SSE
-                            response = requests.post(
-                                f"{backend_url().rstrip('/')}/query?graph_name={st.session_state.graph_name}",
-                                json={"question": prompt, "session_id": st.session_state["session_id"]},
-                                stream=True,
-                                timeout=120
-                            )
-                            response.raise_for_status()
-                            
-                            final_answer = ""
-                            cypher_queries = []
-                            
-                            for line in response.iter_lines():
-                                if not line:
-                                    continue
-                                line_str = line.decode('utf-8')
-                                if line_str.startswith("data: "):
-                                    event = json.loads(line_str[6:])
-                                    ev_type = event.get("type")
-                                    ev_content = event.get("content")
-                                    
-                                    if ev_type == "thought":
-                                        st.write(f"💭 **Thought:** {ev_content}")
-                                    elif ev_type == "tool_start":
-                                        t_name = event.get("name")
-                                        t_input = event.get("input", {})
-                                        st.write(f"🔧 **Running tool:** `{t_name}`")
-                                        if t_name == "execute_cypher" and "query" in t_input:
-                                            cypher_queries.append(t_input["query"])
-                                            st.code(t_input["query"], language="cypher")
-                                    elif ev_type == "tool_output":
-                                        t_name = event.get("name")
-                                        st.write(f"📥 *Tool outputs received.*")
-                                    elif ev_type == "final_answer":
-                                        final_answer = ev_content
-                                        status.update(label="Agent reasoning complete", state="complete")
-                                    elif ev_type == "graph":
-                                        st.session_state["last_graph"] = ev_content
-                                    elif ev_type == "error":
-                                        st.error(f"Error: {ev_content}")
-                                        status.update(label="Agent failed", state="error")
-                            
-                            if final_answer:
-                                st.markdown(final_answer)
-                                if cypher_queries:
-                                    with st.expander("Executed Cypher Queries"):
-                                        for q in cypher_queries:
-                                            st.code(q, language="cypher")
-                                st.session_state["messages"].append({"role": "assistant", "content": final_answer})
-                                
-                                # If this is the first assistant message, autolabel the session
-                                if len(st.session_state["messages"]) <= 2:
-                                    try:
-                                        requests.post(f"{backend_url().rstrip('/')}/sessions/{st.session_state['session_id']}/autolabel", timeout=10)
-                                        refresh_sessions()
-                                    except Exception:
-                                        pass
-                                st.rerun()
-                        except Exception as exc:
-                            st.error(f"Query failed: {exc}")
-                            status.update(label="Query failed", state="error")
-    with preview_col:
-        st.subheader("Session Stats")
-        st.write(f"**Messages:** {len(st.session_state['messages'])}")
-        st.write(f"**Retrieved Nodes:** {len(st.session_state['last_graph'].get('nodes', []))}")
-        st.write(f"**Retrieved Edges:** {len(st.session_state['last_graph'].get('edges', []))}")
+with chat_tab:
+    history = st.container(height=520)
+    with history:
+        if not st.session_state["messages"]:
+            st.caption("No messages yet. Try: *“What node labels exist in this graph?”*")
+        for message in st.session_state["messages"]:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+
+    prompt = st.chat_input("Ask about the knowledge graph…")
+    if prompt:
+        st.session_state["messages"].append({"role": "user", "content": prompt})
+        with history:
+            with st.chat_message("user"):
+                st.markdown(prompt)
+            with st.chat_message("assistant"):
+                answer = stream_agent_response(prompt)
+                if answer:
+                    st.markdown(answer)
+                    if st.session_state["last_cypher"]:
+                        with st.expander("Cypher executed"):
+                            for query in st.session_state["last_cypher"]:
+                                st.code(query, language="cypher")
+        if answer:
+            st.session_state["messages"].append({"role": "assistant", "content": answer})
+            if len(st.session_state["messages"]) <= 2:
+                try:
+                    api_post(f"/sessions/{st.session_state['session_id']}/autolabel", timeout=30)
+                    refresh_sessions()
+                except Exception:
+                    pass
+            st.rerun()
+
+with graph_tab:
+    nodes = st.session_state["last_graph"].get("nodes", [])
+    edges = st.session_state["last_graph"].get("edges", [])
+    stat_nodes, stat_edges, stat_labels = st.columns(3)
+    stat_nodes.metric("Retrieved nodes", len(nodes))
+    stat_edges.metric("Retrieved edges", len(edges))
+    stat_labels.metric("Labels", len({n.get("label", "Node") for n in nodes}))
+    render_graph(st.session_state["last_graph"])
 
 with schema_tab:
-    st.subheader("Database Schema Definitions")
-    try:
-        schema = st.session_state.get("schema")
-        if not schema:
-            schema = api_get(f"/graph-schema?graph_name={st.session_state.graph_name}").json()
-            st.session_state["schema"] = schema
-        st.json(schema)
-    except Exception as exc:
-        st.error(f"Unable to load schema: {exc}")
+    if st.button("Refresh schema"):
+        st.session_state["schema"] = None
+    schema = st.session_state.get("schema")
+    if schema is None:
+        schema = fetch_json(f"/graph-schema?graph_name={st.session_state['graph_name']}")
+        st.session_state["schema"] = schema
+    if not schema:
+        st.warning("Unable to load the schema — is the backend connected?")
+    else:
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Nodes", f"{schema.get('node_count', 0):,}")
+        m2.metric("Edges", f"{schema.get('edge_count', 0):,}")
+        m3.metric("Node labels", len(schema.get("labels", [])))
+        m4.metric("Relationship types", len(schema.get("relationship_types", [])))
+
+        detailed = fetch_json(
+            f"/graph-schema/detailed?graph_name={st.session_state['graph_name']}"
+        )
+        col_labels, col_rels = st.columns(2)
+        with col_labels:
+            st.markdown("##### Node labels")
+            if detailed and isinstance(detailed.get("nodes"), dict) and detailed["nodes"]:
+                st.dataframe(
+                    [
+                        {"Label": label, "Properties": ", ".join(props)}
+                        for label, props in sorted(detailed["nodes"].items())
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.caption(", ".join(schema.get("labels", [])) or "—")
+        with col_rels:
+            st.markdown("##### Relationships")
+            if detailed and detailed.get("relationships"):
+                st.dataframe(
+                    [
+                        {
+                            "Pattern": f"(:{r.get('from')})-[:{r.get('type')}]->(:{r.get('to')})",
+                        }
+                        for r in detailed["relationships"]
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.caption(", ".join(schema.get("relationship_types", [])) or "—")
+
+        with st.expander("Raw schema JSON"):
+            st.json({"summary": schema, "detailed": detailed})

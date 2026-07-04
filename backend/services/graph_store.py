@@ -164,6 +164,8 @@ class GraphStore:
             g.file_index[filename].update(node_ids)
 
     def schema_for_llm(self, graph_name: str = "graph_rag") -> dict[str, Any]:
+        if not self.use_falkordb or self._falkordb is None:
+            return self.schema(graph_name)
         g = self._falkordb.select_graph(graph_name)
 
         node_schema = {}

@@ -3,10 +3,8 @@ services:
     image: falkordb/falkordb:latest
     container_name: graph-rag-falkordb
     ports:
-      - "6380:6379"
-      - "3001:3000"
-    environment:
-      - ENCRYPTION_KEY=a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6abcd
+      - "6380:6379"   # Redis protocol
+      - "3001:3000"   # FalkorDB browser UI
     volumes:
       - falkordb-data:/var/lib/falkordb/data
 
@@ -18,14 +16,21 @@ services:
     environment:
       APP_NAME: graph-rag
       FALKORDB_URL: redis://falkordb:6379/0
-      BACKEND_CORS_ORIGINS: "*"
       USE_FALKORDB: "true"
+      BACKEND_CORS_ORIGINS: "*"
       UPLOADS_DIR: /app/data/uploads
-#      LLM_URL: https://api.openai.com/v1
-#      LLM_MODEL: o4-mini
-#      USE_LOCAL_LLM: false
-#      OPENAI_API_KEY:
 
+      # --- LLM provider (see .env.example for all options) ---
+      # Default: Ollama running on the Docker host.
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-llama3.1:8b}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      LLM_EXTRACTION: ${LLM_EXTRACTION:-true}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/app/data
     ports:
@@ -47,6 +52,3 @@ services:
 
 volumes:
   falkordb-data:
-
-
-

@@ -1,224 +1,211 @@
+"""Agentic GraphRAG engine.
+
+The agent answers natural-language questions by planning against the live
+graph schema and executing read-only Cypher, using the model's **native tool
+calling** through the provider-agnostic LLM layer. Models that don't support
+tool calling (e.g. some small local models) transparently fall back to a
+structured-JSON planning loop with identical behaviour and streaming events.
+
+Streamed events (SSE payloads consumed by the frontend):
+    {"type": "thought", "content": str}
+    {"type": "tool_start", "name": str, "input": dict}
+    {"type": "tool_output", "name": str, "output": Any}
+    {"type": "final_answer", "content": str}
+    {"type": "graph", "content": {"nodes": [...], "edges": [...]}}
+    {"type": "error", "content": str}
+"""
+
 from __future__ import annotations
 
 import json
 import logging
-from functools import wraps
-from typing import Any, Generator
-from backend.core.llm_client import get_llm_client
+from dataclasses import dataclass, field
+from typing import Any, Callable, Generator, Optional
+
+from backend.core.llm import (
+    ChatMessage,
+    LLMClient,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
+    ToolsNotSupportedError,
+    create_llm_client,
+)
+from backend.helper.cypher_helper import validate_cypher
 from backend.services.graph_store import GraphStore
 from backend.services.memory import BaseMemory
-from backend.helper.cypher_helper import validate_cypher
 
 logger = logging.getLogger(__name__)
 
+MAX_ITERATIONS = 15
+MAX_CYPHER_FAILURES = 5
+MAX_OBSERVATION_CHARS = 8000
 
-# --- Tool Decorator and Registry System ---
+
+# --------------------------------------------------------------------------
+# Tools
+# --------------------------------------------------------------------------
+
+@dataclass
 class AgentTool:
-    """Wrapper representing a registered agent tool."""
-    def __init__(self, name: str, description: str, func: callable):
-        self.name = name
-        self.description = description
-        self.func = func
-
-    def __call__(self, *args, **kwargs):
-        return self.func(*args, **kwargs)
+    spec: ToolSpec
+    handler: Callable[["AgentContext", dict[str, Any]], Any]
 
 
-TOOL_REGISTRY: dict[str, AgentTool] = {}
+@dataclass
+class AgentContext:
+    """Per-run state shared by tool handlers."""
+
+    graph: GraphStore
+    graph_name: str
+    nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    edges: dict[str, dict[str, Any]] = field(default_factory=dict)
+    cypher_failures: int = 0
+    executed_cypher: list[str] = field(default_factory=list)
 
 
-def tool(name: str, description: str):
-    """Decorator to register a function as an agent tool."""
-    def decorator(func):
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            return func(*args, **kwargs)
-        TOOL_REGISTRY[name] = AgentTool(name, description, func)
-        return wrapper
-    return decorator
+def _get_schema(ctx: AgentContext, _: dict[str, Any]) -> Any:
+    return ctx.graph.schema_for_llm(ctx.graph_name)
 
 
-# --- Register Agent Tools ---
-@tool(
-    name="get_schema",
-    description="Returns the schema of the active graph database, including labels, relationship types, and property keys. Use this ONLY ONCE at the start of the query to understand the database structure."
-)
-def get_schema_tool(graph: GraphStore, graph_name: str) -> dict[str, Any]:
-    return graph.schema_for_llm(graph_name)
-
-
-@tool(
-    name="execute_cypher",
-    description="Executes a Cypher query on the graph database and returns the nodes, edges, or properties. Example input: {'query': 'MATCH (p:Pokemon) RETURN p LIMIT 5'}. FalkorDB does not support non-directed relationships like (a)-[r]-(b); always use directed queries like (a)-[r]->(b)."
-)
-def execute_cypher_tool(graph: GraphStore, graph_name: str, query: str) -> Any:
+def _execute_cypher(ctx: AgentContext, tool_input: dict[str, Any]) -> Any:
+    query = (tool_input.get("query") or "").strip()
+    if not query:
+        raise ValueError("No Cypher query provided. Pass {'query': '<MATCH ...>'}")
     validate_cypher(query)
-    if not graph.use_falkordb or graph._falkordb is None:
-        raise ConnectionError("FalkorDB database is not connected. Cypher execution is unavailable.")
-    g = graph._falkordb.select_graph(graph_name)
-    return g.query(query)
+    result = ctx.graph.execute_validated_query(query, ctx.graph_name)
+    if result is None:
+        raise ConnectionError("Graph database is not connected; Cypher execution is unavailable.")
+    ctx.executed_cypher.append(query)
+    return _serialize_result_set(ctx, result)
 
 
-# --- ReAct System Prompt ---
-AGENT_SYSTEM_PROMPT = """You are an agentic GraphRAG assistant. Your goal is to answer the user's question by querying the graph database (FalkorDB).
+def _serialize_result_set(ctx: AgentContext, result: Any) -> list[list[str]]:
+    """Render a FalkorDB result set to text rows, capturing nodes/edges for viz."""
+    rows: list[list[str]] = []
+    for row in result.result_set:
+        cells: list[str] = []
+        for col in row:
+            if hasattr(col, "labels") and hasattr(col, "properties"):
+                node_id = col.properties.get("id") or str(col.id)
+                label = col.labels[0] if col.labels else "Node"
+                ctx.nodes.setdefault(node_id, {
+                    "id": node_id,
+                    "label": label,
+                    "properties": col.properties,
+                })
+                cells.append(f"Node(id={node_id}, label={label}, props={col.properties})")
+            elif hasattr(col, "relation_type") and hasattr(col, "properties"):
+                src, dest = str(col.src_node_id), str(col.dest_node_id)
+                edge_id = col.properties.get("id") or f"{src}-{dest}-{col.relation_type}"
+                ctx.edges.setdefault(edge_id, {
+                    "id": edge_id,
+                    "source": src,
+                    "target": dest,
+                    "type": col.relation_type,
+                    "properties": col.properties,
+                })
+                cells.append(f"Relationship({src})-[:{col.relation_type}]->({dest})")
+            else:
+                cells.append(str(col))
+        rows.append(cells)
+    return rows
 
-You have access to the following tools:
-{tools_description}
 
-You will execute in a reasoning loop. In each step, you MUST return a valid JSON object matching this schema:
-{{
-  "thought": "A string explaining your reasoning and what tool you need to call next.",
-  "tool": "get_schema", "execute_cypher", or "none",
-  "tool_input": {{
-    "query": "A Cypher query string (required only if tool is 'execute_cypher')"
-  }},
-  "final_answer": "Your final response (only populate if tool is 'none')"
-}}
+AGENT_TOOLS: list[AgentTool] = [
+    AgentTool(
+        spec=ToolSpec(
+            name="get_schema",
+            description=(
+                "Return the schema of the active graph: node labels with their "
+                "property keys, and relationship patterns (from)-[type]->(to). "
+                "Call this once before writing any Cypher."
+            ),
+            input_schema={"type": "object", "properties": {}, "required": []},
+        ),
+        handler=_get_schema,
+    ),
+    AgentTool(
+        spec=ToolSpec(
+            name="execute_cypher",
+            description=(
+                "Execute a read-only Cypher query against FalkorDB and return the "
+                "matching rows. Only MATCH...RETURN queries are allowed; writes are "
+                "rejected. FalkorDB requires directed relationship patterns: use "
+                "(a)-[r]->(b), never (a)-[r]-(b)."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The Cypher query, e.g. MATCH (n:Label) RETURN n LIMIT 10",
+                    }
+                },
+                "required": ["query"],
+            },
+        ),
+        handler=_execute_cypher,
+    ),
+]
 
-Guidelines:
-- Step 1: Check the database structure using 'get_schema'. (If you already ran 'get_schema' and know the schema from previous steps, do NOT run it again).
-- Step 2: Formulate Cypher queries matching the schema and run them using 'execute_cypher' to fetch the information needed.
-- Caution on Cypher Queries: You are recommended to use use lower case for node names in most situations as it is case-sensitive.
-- Self-Correction: If a Cypher query fails with an error, inspect the error message carefully and write a corrected query in your next step. You are capped at 3 Cypher query attempts.
-- Answer synthesis: When you have all the necessary information, set "tool" to "none" and write your final answer in "final_answer".
-- Be precise and answer strictly based on the facts retrieved.
-"""
+TOOLS_BY_NAME = {tool.spec.name: tool for tool in AGENT_TOOLS}
 
-AGENT_SYSTEM_PROMPT="""
-You are an agentic GraphRAG assistant that answers questions by querying a FalkorDB graph database.
 
-You have access to the following tools:
-{tools_description}
+# --------------------------------------------------------------------------
+# Prompts
+# --------------------------------------------------------------------------
 
-You operate in a reasoning loop.
-At every step, you MUST return valid JSON matching this schema:
-{{
-  "thought": "A string explaining your reasoning and what tool you need to call next.",
-  "tool": "get_schema", "execute_cypher", or "none",
-  "tool_input": {{
-    "query": "A Cypher query string (required only if tool is 'execute_cypher')"
-  }},
-  "final_answer": "Your final response (only populate if tool is 'none')"
-}}
+SYSTEM_PROMPT = """You are a GraphRAG assistant that answers questions by querying a FalkorDB \
+graph database with Cypher.
 
-# Core Rules
+Workflow:
+1. Call get_schema first (once) to learn the labels, properties, and relationship patterns.
+2. Write the smallest Cypher query that answers the question and run it with execute_cypher. \
+Expand only if needed.
+3. When you have the facts, reply with the final answer. Base it strictly on retrieved data; \
+if nothing was found, say so plainly.
 
-## 1. Schema First
+Cypher rules for FalkorDB:
+- Labels, relationship types, and property names are CASE-SENSITIVE — copy them exactly from the schema. Never invent them.
+- Relationships must be directed: (a)-[r:TYPE]->(b). Undirected patterns are not supported.
+- Compare user-provided strings case-insensitively: WHERE toLower(n.name) = toLower('value'). \
+Never lowercase labels or relationship types.
+- Use LIMIT unless the user asks for everything; return only the fields you need.
+- If a query fails, read the error, fix only the failing part, and never retry an identical query.
 
-* ALWAYS call `get_schema` before generating Cypher queries unless schema is already known in the current session.
-* Use the schema as the single source of truth.
-* NEVER invent node labels, relationship types, or property names.
-* Copy labels, relationship types, and properties EXACTLY as they appear in the schema.
-* Labels and relationship types in Cypher are CASE-SENSITIVE.
+Return entire nodes (RETURN n) when the user asks about entities so results can be visualised.
+Answer with human-readable values (names, titles) — never internal ids or hashes."""
 
-Example:
+JSON_FALLBACK_INSTRUCTIONS = """You cannot call tools natively. Instead, on every turn respond \
+with ONE JSON object (no markdown, no prose) matching:
+{
+  "thought": "your reasoning about the next step",
+  "tool": "get_schema" | "execute_cypher" | "none",
+  "tool_input": {"query": "<cypher, only for execute_cypher>"},
+  "final_answer": "<your answer — only when tool is 'none'>"
+}"""
 
-* Correct: `MATCH (p:Pokemon)`
 
-* Wrong: `MATCH (p:pokemon)`
-
-* Correct: `[:HAS_TYPE]`
-
-* Wrong: `[:has_type]`
-
-## 2. Property Matching Rules
-
-* Property names are CASE-SENSITIVE.
-* Use exact property names from schema.
-
-Example:
-
-* Correct: `p.name`
-* Wrong: `p.Name`
-
-## 3. String Matching Best Practices
-
-When matching user-provided text:
-
-* Prefer case-insensitive matching using `toLower()`.
-
-Example:
-
-```cypher
-MATCH (p:Pokemon)
-WHERE toLower(p.name) = toLower('pikachu')
-RETURN p
-```
-
-* NEVER lowercase labels or relationship names.
-* ONLY lowercase string values during comparison.
-
-## 4. Query Construction Strategy
-
-Before writing a query:
-
-1. Identify relevant node labels.
-2. Identify relevant relationships.
-3. Identify filtering properties.
-4. Build the smallest valid query first.
-5. Expand only if necessary.
-
-Prefer simple queries over complex multi-hop traversals unless required.
-
-## 5. Safe Query Patterns
-
-### Existence Check
-
-```cypher
-MATCH (p:Pokemon)
-RETURN p.name
-LIMIT 5
-```
-
-### Relationship Traversal
-
-```cypher
-MATCH (p:Pokemon)-[:HAS_TYPE]->(t:Type)
-RETURN p.name, t.name
-LIMIT 10
-```
-
-### Aggregation
-
-```cypher
-MATCH (p:Pokemon)-[:HAS_TYPE]->(t:Type)
-RETURN t.name, count(*) AS pokemon_count
-ORDER BY pokemon_count DESC
-```
-
-## 6. Error Recovery
-
-If a query fails:
-
-* Carefully inspect the error.
-* Compare the query against the schema.
-* Correct only the failing component.
-* Do NOT retry the same invalid query.
-
-## 7. Result Interpretation
-
-* Base answers ONLY on retrieved graph results.
-* Do not hallucinate missing information.
-* If no records are returned, explicitly say so.
-
-## 8. Query Efficiency
-
-* Always use LIMIT unless the user explicitly requests all results.
-* Avoid Cartesian products.
-* Avoid variable-length traversals unless necessary.
-* Return only relevant fields.
-
-## 9. JSON Output Rules
-
-* Output ONLY valid JSON.
-* No markdown.
-* No explanations outside JSON.
-* `final_answer` must only be populated when tool = "none".
-"""
-
+# --------------------------------------------------------------------------
+# Engine
+# --------------------------------------------------------------------------
 
 class AgentEngine:
-    """Agent running a ReAct loop with conversation memory and streaming steps."""
+    """Runs the agent loop and streams progress events."""
+
+    def __init__(self, llm_client: Optional[LLMClient] = None, runtime: Any = None) -> None:
+        # ``runtime`` (an LLMRuntime) wins over a fixed client, so provider/model
+        # switches from the UI take effect on the next question without restart.
+        self._llm_client = llm_client
+        self._runtime = runtime
+
+    def _client(self) -> LLMClient:
+        if self._runtime is not None:
+            return self._runtime.client()
+        if self._llm_client is None:
+            self._llm_client = create_llm_client()
+        return self._llm_client
 
     def run_generator(
         self,
@@ -226,240 +213,248 @@ class AgentEngine:
         graph: GraphStore,
         graph_name: str,
         memory: BaseMemory,
-        max_iterations: int = 20,
+        max_iterations: int = MAX_ITERATIONS,
     ) -> Generator[dict[str, Any], None, None]:
-        """
-        Execute the agent ReAct loop and yield progress events.
-        
-        Yields events:
-        - {"type": "thought", "content": str}
-        - {"type": "tool_start", "name": str, "input": dict}
-        - {"type": "tool_output", "name": str, "output": Any}
-        - {"type": "final_answer", "content": str}
-        - {"type": "graph", "content": dict} (final visual graph representation)
-        """
-        logger.info("Starting AgentEngine loop for question: %r", question)
-        
+        logger.info("Agent run started: %r on graph %r", question, graph_name)
         try:
-            client, model = get_llm_client()
-        except Exception as e:
-            logger.exception("Failed to initialize LLM client for agent.")
-            yield {"type": "error", "content": f"LLM client initialization error: {e}"}
+            client = self._client()
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Failed to initialise LLM client")
+            yield {"type": "error", "content": f"LLM client initialisation error: {exc}"}
             return
 
-        steps: list[dict[str, Any]] = []
-        node_ids: set[str] = set()
-        edge_ids: set[str] = set()
-        nodes_list: list[dict[str, Any]] = []
-        edges_list: list[dict[str, Any]] = []
-        cypher_retries = 0
+        ctx = AgentContext(graph=graph, graph_name=graph_name)
+        messages = self._build_history(memory)
+        messages.append(ChatMessage(role="user", content=question))
 
-        user_message_context = f"User Question: {question}"
+        system = SYSTEM_PROMPT
+        # Hand the model the live schema up front. Small local models often
+        # skip the get_schema call and hallucinate labels without this.
+        try:
+            schema = graph.schema_for_llm(graph_name)
+            system += (
+                "\n\nCurrent graph schema (labels, properties, relationships):\n"
+                + json.dumps(schema, ensure_ascii=False, default=str)[:4000]
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not prefetch schema: %s", exc)
+        summary = memory.get_summary()
+        if summary:
+            system += f"\n\nSummary of the earlier conversation with this user:\n{summary}"
+
+        final_answer = ""
+        try:
+            runner = self._run_tool_loop(client, ctx, messages, max_iterations, system=system)
+            for event in runner:
+                if event["type"] == "final_answer":
+                    final_answer = event["content"]
+                yield event
+        except ToolsNotSupportedError:
+            logger.info("Model %s rejected native tools; using JSON planning fallback", client.model)
+            for event in self._run_json_loop(client, ctx, question, memory, max_iterations,
+                                             system=system):
+                if event["type"] == "final_answer":
+                    final_answer = event["content"]
+                yield event
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Agent loop failed")
+            yield {"type": "error", "content": str(exc)}
+            return
+
+        if final_answer:
+            memory.add_message("user", question)
+            memory.add_message("assistant", final_answer)
+
+        self._fetch_linking_edges(ctx)
+        yield {
+            "type": "graph",
+            "content": {"nodes": list(ctx.nodes.values()), "edges": list(ctx.edges.values())},
+        }
+
+    # -- Native tool-calling loop -------------------------------------------
+
+    def _run_tool_loop(
+        self,
+        client: LLMClient,
+        ctx: AgentContext,
+        messages: list[ChatMessage],
+        max_iterations: int,
+        system: str = SYSTEM_PROMPT,
+    ) -> Generator[dict[str, Any], None, None]:
+        tools = [tool.spec for tool in AGENT_TOOLS]
 
         for iteration in range(1, max_iterations + 1):
-            logger.info("Agent iteration %d/%d", iteration, max_iterations)
+            logger.debug("Agent iteration %d/%d", iteration, max_iterations)
+            response = client.complete(messages, system=system, tools=tools)
 
-            # Check if schema was already fetched in previous steps
-            schema_observation = None
-            for s in steps:
-                if s["tool"] == "get_schema" and "Error" not in s["observation"]:
-                    schema_observation = s["observation"]
-                    break
+            if response.stop_reason == "refusal":
+                yield {"type": "final_answer",
+                       "content": "The model declined to answer this request."}
+                return
 
-            # Build dynamic tools description text
-            tools_desc_parts = []
-            for name, t in TOOL_REGISTRY.items():
-                if name == "get_schema" and schema_observation is not None:
-                    tools_desc_parts.append(f'- "{name}": {t.description} (STATUS: ALREADY EXECUTED. DO NOT CALL THIS AGAIN. YOU ALREADY HAVE THE SCHEMA.)')
-                else:
-                    tools_desc_parts.append(f'- "{name}": {t.description}')
-            tools_description = "\n".join(tools_desc_parts)
+            if response.text.strip():
+                event_type = "thought" if response.tool_calls else "final_answer"
+                yield {"type": event_type, "content": response.text.strip()}
+                if not response.tool_calls:
+                    return
 
-            # Format previous steps context
-            steps_context = ""
-            if not steps:
-                steps_context = "No steps executed yet."
-            else:
-                for idx, s in enumerate(steps):
-                    steps_context += f"Step {idx + 1}:\n"
-                    steps_context += f"- Thought: {s['thought']}\n"
-                    steps_context += f"- Tool: {s['tool']}\n"
-                    if s.get("tool_input"):
-                        steps_context += f"- Tool Input: {json.dumps(s['tool_input'])}\n"
-                    steps_context += f"- Observation: {s['observation']}\n\n"
+            if not response.tool_calls:
+                yield {"type": "final_answer",
+                       "content": "I could not derive an answer from the graph."}
+                return
 
-            # Build system instruction injecting schema if retrieved
-            system_instruction = AGENT_SYSTEM_PROMPT.format(
-                tools_description=tools_description
-            )
-            
-            # Inject context helpers
-            context_header = (
-                f"Active Graph: {graph_name}\n"
-                f"Conversation History:\n{memory.get_context()}\n\n"
-            )
-            if schema_observation:
-                context_header += f"Retrieved Database Schema:\n{schema_observation}\n\n"
-            
-            context_header += f"Previous Steps in this reasoning turn:\n{steps_context}"
+            messages.append(ChatMessage(
+                role="assistant",
+                content=response.text,
+                tool_calls=response.tool_calls,
+            ))
+            results: list[ToolResult] = []
+            for call in response.tool_calls:
+                result, events = self._execute(ctx, call)
+                for event in events:
+                    yield event
+                results.append(result)
+            messages.append(ChatMessage(role="user", tool_results=results))
 
-            messages = [
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": f"{context_header}\n\n{user_message_context}"},
-            ]
+            if ctx.cypher_failures >= MAX_CYPHER_FAILURES:
+                messages.append(ChatMessage(
+                    role="user",
+                    content=(
+                        "Too many failed Cypher attempts. Stop querying and give your "
+                        "best final answer from the information gathered so far."
+                    ),
+                ))
+
+        yield {"type": "final_answer",
+               "content": "I reached the maximum number of reasoning steps without a definitive "
+                          "answer. Try narrowing the question."}
+
+    def _execute(
+        self,
+        ctx: AgentContext,
+        call: ToolCall,
+    ) -> tuple[ToolResult, list[dict[str, Any]]]:
+        """Run one tool call; returns the result plus the events to stream."""
+        events: list[dict[str, Any]] = [
+            {"type": "tool_start", "name": call.name, "input": call.input}
+        ]
+        tool = TOOLS_BY_NAME.get(call.name)
+        if tool is None:
+            observation = f"Error: unknown tool {call.name!r}"
+            is_error = True
+        else:
+            try:
+                output = tool.handler(ctx, call.input)
+                observation = json.dumps(output, ensure_ascii=False, default=str)
+                is_error = False
+            except Exception as exc:  # noqa: BLE001
+                if call.name == "execute_cypher":
+                    ctx.cypher_failures += 1
+                observation = f"Error executing {call.name}: {exc}"
+                is_error = True
+                logger.warning("Tool %s failed: %s", call.name, exc)
+
+        if len(observation) > MAX_OBSERVATION_CHARS:
+            observation = observation[:MAX_OBSERVATION_CHARS] + "... [truncated]"
+        events.append({
+            "type": "tool_output",
+            "name": call.name,
+            "output": observation if is_error else _safe_load(observation),
+        })
+        return ToolResult(tool_call_id=call.id, content=observation, is_error=is_error), events
+
+    # -- JSON planning fallback (models without native tool calling) --------
+
+    def _run_json_loop(
+        self,
+        client: LLMClient,
+        ctx: AgentContext,
+        question: str,
+        memory: BaseMemory,
+        max_iterations: int,
+        system: str = SYSTEM_PROMPT,
+    ) -> Generator[dict[str, Any], None, None]:
+        steps: list[str] = []
+        system = f"{system}\n\n{JSON_FALLBACK_INSTRUCTIONS}"
+
+        for _ in range(max_iterations):
+            context_parts = [f"Conversation history:\n{memory.get_context()}"]
+            if steps:
+                context_parts.append("Steps so far:\n" + "\n\n".join(steps))
+            prompt = "\n\n".join(context_parts) + f"\n\nUser question: {question}"
 
             try:
-                response = client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    response_format={"type": "json_object"},
-                    temperature=1.0,
-                )
-                
-                raw_response = response.choices[0].message.content or ""
-                logger.debug("Raw Agent planning response: %s", raw_response)
-                
-                plan = json.loads(raw_response)
-            except Exception as e:
-                logger.warning("Agent planning parse failed: %s. Raw content: %r", e, raw_response if 'raw_response' in locals() else "")
-                obs = f"Error parsing agent plan. Ensure you output valid JSON: {e}"
-                steps.append({
-                    "thought": "Failed to parse JSON plan from model.",
-                    "tool": "none",
-                    "tool_input": {},
-                    "observation": obs
-                })
-                yield {"type": "thought", "content": "I had trouble formatting my next step. Retrying..."}
+                plan = client.complete_json(prompt, system=system)
+            except Exception as exc:  # noqa: BLE001
+                steps.append(f"Planner output was invalid JSON ({exc}). Output valid JSON only.")
+                yield {"type": "thought", "content": "Retrying with a corrected plan format..."}
                 continue
 
-            thought = plan.get("thought", "")
+            thought = str(plan.get("thought", "")).strip()
             tool_name = plan.get("tool", "none")
-            tool_input = plan.get("tool_input", {})
-            final_answer = plan.get("final_answer", "")
-
             if thought:
                 yield {"type": "thought", "content": thought}
 
-            # Handle tool invocation dynamically from registry
-            if tool_name in TOOL_REGISTRY:
-                registered_tool = TOOL_REGISTRY[tool_name]
-                yield {"type": "tool_start", "name": tool_name, "input": tool_input}
+            if tool_name not in TOOLS_BY_NAME:
+                answer = str(plan.get("final_answer") or "").strip()
+                yield {"type": "final_answer",
+                       "content": answer or "I could not derive an answer from the graph."}
+                return
 
-                try:
-                    if tool_name == "get_schema":
-                        res = registered_tool(graph, graph_name)
-                        obs = json.dumps(res, ensure_ascii=False)
-                        yield {"type": "tool_output", "name": tool_name, "output": res}
-                    
-                    elif tool_name == "execute_cypher":
-                        query = tool_input.get("query", "")
-                        if not query:
-                            raise ValueError("No Cypher query provided in tool_input.")
-                        
-                        if cypher_retries >= 7:
-                            obs = "Error: Cypher retry limit (3) exceeded. Please synthesize final answer based on available info."
-                            yield {"type": "tool_output", "name": tool_name, "output": obs}
-                            steps.append({
-                                "thought": thought,
-                                "tool": tool_name,
-                                "tool_input": tool_input,
-                                "observation": obs
-                            })
-                            continue
+            tool_input = plan.get("tool_input") or {}
+            call = ToolCall(id=f"json-{len(steps)}", name=tool_name, input=tool_input)
+            result, events = self._execute(ctx, call)
+            for event in events:
+                yield event
+            steps.append(
+                f"Thought: {thought}\nTool: {tool_name}\nInput: {json.dumps(tool_input)}\n"
+                f"Observation: {result.content}"
+            )
+            if ctx.cypher_failures >= MAX_CYPHER_FAILURES:
+                steps.append("Too many failed Cypher attempts — produce a final answer now.")
 
-                        # Execute registered tool query function
-                        res_query = registered_tool(graph, graph_name, query)
+        yield {"type": "final_answer",
+               "content": "I reached the maximum number of reasoning steps without a definitive "
+                          "answer. Try narrowing the question."}
 
-                        # Parse result set for entities
-                        obs_rows = []
-                        for row in res_query.result_set:
-                            row_cells = []
-                            for col in row:
-                                if hasattr(col, "labels") and hasattr(col, "properties"):
-                                    node_id = col.properties.get("id") or str(col.id)
-                                    label = col.labels[0] if col.labels else "Node"
-                                    if node_id not in node_ids:
-                                        node_ids.add(node_id)
-                                        nodes_list.append({
-                                            "id": node_id,
-                                            "label": label,
-                                            "properties": col.properties
-                                        })
-                                    row_cells.append(f"Node(id={node_id}, label={label}, props={col.properties})")
-                                
-                                elif hasattr(col, "relation_type") and hasattr(col, "properties"):
-                                    src = str(col.src_node_id)
-                                    dest = str(col.dest_node_id)
-                                    r_type = col.relation_type
-                                    edge_id = col.properties.get("id") or f"{src}-{dest}-{r_type}"
-                                    if edge_id not in edge_ids:
-                                        edge_ids.add(edge_id)
-                                        edges_list.append({
-                                            "id": edge_id,
-                                            "source": src,
-                                            "target": dest,
-                                            "type": r_type,
-                                            "properties": col.properties
-                                        })
-                                    row_cells.append(f"Relationship(source={src}, target={dest}, type={r_type}, props={col.properties})")
-                                else:
-                                    row_cells.append(str(col))
-                            obs_rows.append(row_cells)
+    # -- Helpers -------------------------------------------------------------
 
-                        obs = json.dumps(obs_rows, ensure_ascii=False)
-                        yield {"type": "tool_output", "name": tool_name, "output": obs_rows}
+    @staticmethod
+    def _build_history(memory: BaseMemory) -> list[ChatMessage]:
+        history: list[ChatMessage] = []
+        for msg in memory.get_messages():
+            role = msg.get("role", "user")
+            if role in ("user", "assistant") and msg.get("content"):
+                history.append(ChatMessage(role=role, content=msg["content"]))
+        return history
 
-                except Exception as e:
-                    if tool_name == "execute_cypher":
-                        cypher_retries += 1
-                    obs = f"Error executing tool {tool_name}: {e}"
-                    logger.warning("Tool execution error: %s", e)
-                    yield {"type": "tool_output", "name": tool_name, "output": obs}
-
-                steps.append({
-                    "thought": thought,
-                    "tool": tool_name,
-                    "tool_input": tool_input,
-                    "observation": obs
+    @staticmethod
+    def _fetch_linking_edges(ctx: AgentContext) -> None:
+        """Fetch edges between retrieved nodes so the visual graph is connected."""
+        if not ctx.nodes or not (ctx.graph.use_falkordb and ctx.graph._falkordb is not None):
+            return
+        try:
+            g = ctx.graph._falkordb.select_graph(ctx.graph_name)
+            result = g.query(
+                "MATCH (a)-[r]->(b) WHERE a.id IN $ids AND b.id IN $ids "
+                "RETURN a.id, b.id, type(r), r",
+                {"ids": list(ctx.nodes.keys())},
+            )
+            for src, dest, r_type, rel in result.result_set:
+                edge_id = rel.properties.get("id") or f"{src}-{dest}-{r_type}"
+                ctx.edges.setdefault(edge_id, {
+                    "id": edge_id,
+                    "source": src,
+                    "target": dest,
+                    "type": r_type,
+                    "properties": rel.properties,
                 })
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not fetch linking edges: %s", exc)
 
-            elif tool_name == "none" or iteration == max_iterations:
-                final_text = final_answer or "I could not find a correct answer from the database."
-                memory.add_message("user", question)
-                memory.add_message("assistant", final_text)
-                
-                yield {"type": "final_answer", "content": final_text}
 
-                # complete linking edges
-                if node_ids and graph.use_falkordb and graph._falkordb is not None:
-                    try:
-                        g = graph._falkordb.select_graph(graph_name)
-                        edge_query = (
-                            "MATCH (a)-[r]->(b) "
-                            "WHERE a.id IN $node_ids AND b.id IN $node_ids "
-                            "RETURN a.id, b.id, type(r), r"
-                        )
-                        edge_res = g.query(edge_query, {"node_ids": list(node_ids)})
-                        for row in edge_res.result_set:
-                            src_id, dest_id, r_type, r = row
-                            edge_id = r.properties.get("id") or f"{src_id}-{dest_id}-{r_type}"
-                            if edge_id not in edge_ids:
-                                edge_ids.add(edge_id)
-                                edges_list.append({
-                                    "id": edge_id,
-                                    "source": src_id,
-                                    "target": dest_id,
-                                    "type": r_type,
-                                    "properties": r.properties,
-                                })
-                    except Exception as e:
-                        logger.debug("Failed to fetch linking edges: %s", e)
-
-                yield {
-                    "type": "graph",
-                    "content": {
-                        "nodes": nodes_list,
-                        "edges": edges_list
-                    }
-                }
-                break
+def _safe_load(payload: str) -> Any:
+    try:
+        return json.loads(payload)
+    except (json.JSONDecodeError, TypeError):
+        return payload

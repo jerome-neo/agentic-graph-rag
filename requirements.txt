@@ -1,7 +1,17 @@
+# Web framework
 fastapi>=0.115,<1.0
 uvicorn[standard]>=0.30,<1.0
 python-multipart>=0.0.9,<1.0
+
+# Graph store
+falkordb>=1.2.0
 redis>=5.0,<6.0
+
+# LLM providers (all routed through backend/core/llm.py)
+openai>=1.40.0          # OpenAI, Ollama, and any OpenAI-compatible endpoint
+anthropic>=0.40.0       # Claude models via the official Anthropic SDK
+
+# File parsing / ingestion
 pandas>=2.2,<3.0
 openpyxl>=3.1,<4.0
 pypdf>=5.0,<6.0
@@ -10,10 +20,9 @@ python-pptx>=1.0,<2.0
 beautifulsoup4>=4.12,<5.0
 lxml>=5.0,<6.0
 ebooklib>=0.18,<1.0
-requests>=2.32,<3.0
+
+# Frontend
 streamlit>=1.37,<2.0
 pyvis>=0.3.2,<0.4
 networkx>=3.3,<4.0
-ollama>=0.1.0,<1.0
-falkordb>=1.2.0
-openai>=1.0.0
+requests>=2.32,<3.0

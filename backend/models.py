@@ -53,6 +53,29 @@ class UploadResponse(BaseModel):
     total_edges: int = 0
 
 
+class ConfigResponse(BaseModel):
+    llm_provider: str
+    llm_model: str
+    llm_extraction: bool
+    supported_extensions: list[str] = Field(default_factory=list)
+
+
+class LLMConfigRequest(BaseModel):
+    provider: str = Field(..., description="ollama | openai | anthropic | openai_compatible")
+    model: str = Field(..., min_length=1)
+    api_key: str | None = Field(default=None, description="Omit to keep the current key")
+    base_url: str | None = Field(default=None, description="Omit to keep/use the provider default")
+
+
+class LLMStatusResponse(BaseModel):
+    provider: str
+    model: str
+    base_url: str | None = None
+    has_api_key: bool = False
+    supported_providers: list[str] = Field(default_factory=list)
+    ollama_models: list[str] = Field(default_factory=list)
+
+
 class HealthResponse(BaseModel):
     status: str
     backend: str

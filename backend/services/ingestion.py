@@ -16,6 +16,7 @@ from pypdf import PdfReader
 
 from backend.services.graph_store import GraphStore
 from backend.services.llm_extractor import LLMExtractor
+from backend.services.tabular_schema import heuristic_table_schema, sanitize_records
 
 try:
     from ebooklib import epub
@@ -36,6 +37,10 @@ SUPPORTED_EXTENSIONS = {
     ".xml",
     ".txt",
 }
+
+# Extraction kinds that carry row-shaped records and go through the
+# schema-inferred tabular pipeline (see ingest_file).
+TABULAR_KINDS = {"tabular", "tabular-fallback", "spreadsheet", "structured-json"}
 
 
 def is_supported(filename: str) -> bool:
@@ -124,25 +129,73 @@ def ingest_file(
     original_name: str,
     llm_extractor: LLMExtractor | None = None,
     graph_name: str = "graph_rag",
+    mode: str = "auto",
 ) -> dict[str, Any]:
+    """Ingest one file into the graph.
+
+    ``mode`` selects the pipeline:
+    - ``auto`` (default): tabular files (CSV/XLSX/JSON arrays) become typed
+      entity graphs via schema inference; everything else becomes a
+      document/chunk/entity graph.
+    - ``tabular``: force the schema-inferred tabular pipeline.
+    - ``document``: force the document pipeline (chunking + LLM extraction).
+    """
     if not is_supported(original_name):
         raise ValueError(f"Unsupported file type: {original_name}")
+    if mode not in {"auto", "tabular", "document"}:
+        raise ValueError(f"Unknown ingest mode: {mode!r}")
+
     text, records, metadata = extract_text_and_records(path)
-    nodes, edges = graph.ingest_document(
-        source_file=original_name,
-        title=Path(original_name).stem,
-        content=text,
-        metadata=metadata | {"content_type": mimetypes.guess_type(original_name)[0] or "application/octet-stream"},
-        records=records,
-        llm_extractor=llm_extractor,
-        graph_name=graph_name,
-    )
+    title = Path(original_name).stem
+    metadata = metadata | {
+        "content_type": mimetypes.guess_type(original_name)[0] or "application/octet-stream"
+    }
+
+    is_tabular = metadata.get("kind") in TABULAR_KINDS and len(records) >= 2
+    if mode == "tabular" or (mode == "auto" and is_tabular):
+        rows = sanitize_records(records)
+        if not rows:
+            raise ValueError(f"No usable rows found in {original_name}")
+        if llm_extractor is not None and llm_extractor.is_available():
+            schema = llm_extractor.infer_table_schema(title, rows)
+        else:
+            schema = heuristic_table_schema(title, rows)
+        nodes, edges = graph.ingest_tabular_document(
+            source_file=original_name,
+            title=title,
+            records=rows,
+            schema=schema,
+            metadata=metadata,
+            graph_name=graph_name,
+        )
+        detail = (
+            f"Mapped {len(rows)} rows to :{schema['primary_label']} nodes"
+            + (
+                f" with categorical links to {sorted(set(schema['categorical_nodes'].values()))}"
+                if schema["categorical_nodes"]
+                else ""
+            )
+        )
+    else:
+        nodes, edges = graph.ingest_document(
+            source_file=original_name,
+            title=title,
+            content=text,
+            metadata=metadata,
+            records=None,
+            llm_extractor=llm_extractor,
+            graph_name=graph_name,
+        )
+        detail = f"Chunked document into {sum(1 for n in nodes if n.label == 'Chunk')} chunks"
+        if llm_extractor is not None and llm_extractor.is_available():
+            detail += " with LLM entity extraction"
+
     return {
         "filename": original_name,
         "nodes_created": len(nodes),
         "edges_created": len(edges),
         "status": "ok",
-        "detail": f"Ingested {len(records) or 1} record groups from {original_name}",
+        "detail": detail,
     }
 
 

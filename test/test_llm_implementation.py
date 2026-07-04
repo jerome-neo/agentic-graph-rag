@@ -1,204 +1,198 @@
-#!/usr/bin/env python
-"""
-Test script to verify the local LLM entity extraction implementation.
-This tests both the LLM extractor functionality and the ingestion pipeline.
+"""Unit tests for the LLM layer, extraction parsing, and ingestion pipelines.
+
+Everything here runs offline: no FalkorDB, no model endpoints.
 """
 
-import logging
+import unittest
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import TemporaryDirectory
 
-# Setup logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-
-def test_config():
-    """Test that config properly loads LLM settings."""
-    from backend.core.config import get_settings
-
-    settings = get_settings()
-
-    assert hasattr(settings, "use_local_llm"), "Config missing use_local_llm"
-    assert hasattr(settings, "llm_url"), "Config missing llm_url"
-    assert hasattr(settings, "llm_model"), "Config missing llm_model"
-
-    logger.info("✓ Config test passed")
-    logger.info(f"  - use_local_llm: {settings.use_local_llm}")
-    logger.info(f"  - ollama_url: {settings.llm_url}")
-    logger.info(f"  - ollama_model: {settings.llm_model}")
+from backend.core.config import get_settings
+from backend.core.llm import parse_json_object
+from backend.services.graph_store import GraphStore
+from backend.services.ingestion import ingest_file
+from backend.services.llm_extractor import LLMExtractor
+from backend.services.tabular_schema import (
+    clean_label,
+    clean_property_key,
+    clean_relationship,
+    heuristic_table_schema,
+    sanitize_records,
+    sanitize_schema,
+)
 
 
-def test_llm_extractor():
-    """Test LLM extractor initialization and availability check."""
-    from backend.services.llm_extractor import LLMExtractor
-
-    extractor = LLMExtractor(ollama_url="http://localhost:11434", model="gemma3:4b")
-
-    assert isinstance(extractor, LLMExtractor), "Failed to create LLMExtractor"
-    assert hasattr(extractor, "is_available"), "LLMExtractor missing is_available method"
-    assert hasattr(extractor, "extract_entities_and_relationships"), "LLMExtractor missing extract method"
-
-    is_available = extractor.is_available()
-    logger.info("✓ LLM extractor test passed")
-    logger.info(f"  - LLM available: {is_available}")
-    if not is_available:
-        logger.warning("  - Ollama not running (this is expected in test environment)")
+class TestConfig(unittest.TestCase):
+    def test_llm_settings_present(self):
+        settings = get_settings()
+        self.assertIn(settings.llm_provider, ("openai", "anthropic", "ollama", "openai_compatible"))
+        self.assertTrue(settings.llm_model)
+        self.assertGreater(settings.llm_max_tokens, 0)
 
 
-def test_llm_extractor_prompt_generation():
-    """Test that the LLM extractor generates proper prompts."""
-    from backend.services.llm_extractor import LLMExtractor
+class TestJsonParsing(unittest.TestCase):
+    def test_plain_object(self):
+        self.assertEqual(parse_json_object('{"a": 1}'), {"a": 1})
 
-    extractor = LLMExtractor()
-    test_text = "John works at Google. Mary is an engineer."
+    def test_markdown_fences(self):
+        self.assertEqual(parse_json_object('```json\n{"a": 1}\n```'), {"a": 1})
 
-    prompt = extractor._build_extraction_prompt(test_text)
-    assert isinstance(prompt, str), "Prompt should be a string"
-    assert "entities" in prompt.lower(), "Prompt should mention entities"
-    assert "relationships" in prompt.lower(), "Prompt should mention relationships"
-    assert test_text in prompt, "Prompt should contain input text"
+    def test_surrounding_prose(self):
+        self.assertEqual(parse_json_object('Sure! {"a": 1} hope that helps'), {"a": 1})
 
-    logger.info("✓ LLM prompt generation test passed")
-
-
-def test_graph_store_ingest_with_llm():
-    """Test that graph store can accept llm_extractor parameter."""
-    from backend.services.graph_store import GraphStore
-    from backend.services.llm_extractor import LLMExtractor
-
-    graph = GraphStore("redis://localhost:6379/0", use_falkordb=False)
-    extractor = LLMExtractor()
-
-    nodes, edges = graph.ingest_document(
-        source_file="test.txt",
-        title="Test Document",
-        content="This is a test document about computers.",
-        records=[],
-        llm_extractor=extractor,
-    )
-
-    # Should at least have Document node
-    assert len(nodes) > 0, "Should have created at least one node"
-    assert any(n.label == "Document" for n in nodes), "Should have Document node"
-
-    logger.info("✓ Graph store ingest test passed")
-    logger.info(f"  - Created {len(nodes)} nodes")
-    logger.info(f"  - Created {len(edges)} edges")
-    if any(n.label not in ["Document", "Chunk", "Record"] for n in nodes):
-        logger.info("  - LLM extracted additional entities!")
+    def test_garbage_raises(self):
+        with self.assertRaises(ValueError):
+            parse_json_object("no json here")
 
 
-def test_ingestion_with_llm_flag():
-    """Test that ingest_file accepts llm_extractor parameter."""
-    from backend.services.graph_store import GraphStore
-    from backend.services.ingestion import ingest_file
-    from backend.services.llm_extractor import LLMExtractor
-
-    graph = GraphStore("redis://localhost:6379/0", use_falkordb=False)
-    extractor = LLMExtractor()
-
-    # Create a temporary test file
-    with NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
-        f.write("Apple is a technology company. Steve Jobs founded it.")
-        temp_path = Path(f.name)
-
-    try:
-        result = ingest_file(graph, temp_path, "test.txt", llm_extractor=extractor)
-
-        assert result["status"] == "ok", f"Ingestion failed: {result}"
-        assert result["nodes_created"] > 0, "Should have created nodes"
-
-        logger.info("✓ Ingestion with LLM test passed")
-        logger.info(f"  - Created {result['nodes_created']} nodes")
-        logger.info(f"  - Created {result['edges_created']} edges")
-    finally:
-        temp_path.unlink()
+class TestExtractionParsing(unittest.TestCase):
+    def test_parse_extraction(self):
+        data = {
+            "entities": [
+                {"name": "Alice", "type": "Person", "properties": {"role": "engineer"}},
+                {"name": "", "type": "Person"},  # dropped: empty name
+            ],
+            "relationships": [
+                {"source": "Alice", "target": "Google", "type": "WORKS_FOR"},
+                {"source": "Alice", "target": "", "type": "KNOWS"},  # dropped
+            ],
+        }
+        entities, relationships = LLMExtractor._parse_extraction(data)
+        self.assertEqual(len(entities), 1)
+        self.assertEqual(entities[0].properties["role"], "engineer")
+        self.assertEqual(len(relationships), 1)
+        self.assertEqual(relationships[0].relationship_type, "WORKS_FOR")
 
 
-def test_ingestion_without_llm():
-    """Test that ingest_file works without llm_extractor (fallback)."""
-    from backend.services.graph_store import GraphStore
-    from backend.services.ingestion import ingest_file
+class TestTabularSchema(unittest.TestCase):
+    def test_key_label_relationship_cleaning(self):
+        self.assertEqual(clean_property_key("Total Points (Max)"), "Total_Points_Max")
+        self.assertEqual(clean_label("growth rate"), "GrowthRate")
+        self.assertEqual(clean_relationship("has type!"), "HAS_TYPE")
 
-    graph = GraphStore("redis://localhost:6379/0", use_falkordb=False)
+    def test_sanitize_records(self):
+        rows = sanitize_records([
+            {"Name ": " Ada ", "Salary": 120000, "Dept": "nan", "Note": None},
+            {"Name ": "", "Salary": None},
+        ])
+        self.assertEqual(rows, [{"Name": "Ada", "Salary": 120000}])
 
-    # Create a temporary test file
-    with NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
-        f.write("Basic document without LLM extraction.")
-        temp_path = Path(f.name)
+    def test_sanitize_schema(self):
+        schema = sanitize_schema({
+            "primary_label": "employee record",
+            "id_column": "Employee ID",
+            "name_column": "Full Name",
+            "categorical_nodes": {"Dept Name": "department"},
+            "relationship_types": {"Dept Name": "in department"},
+        })
+        self.assertEqual(schema["primary_label"], "EmployeeRecord")
+        self.assertEqual(schema["id_column"], "Employee_ID")
+        self.assertEqual(schema["categorical_nodes"], {"Dept_Name": "Department"})
+        self.assertEqual(schema["relationship_types"], {"Dept_Name": "IN_DEPARTMENT"})
 
-    try:
-        result = ingest_file(graph, temp_path, "test.txt", llm_extractor=None)
-
-        assert result["status"] == "ok", f"Ingestion failed: {result}"
-        assert result["nodes_created"] > 0, "Should have created nodes"
-
-        logger.info("✓ Ingestion fallback test passed (without LLM)")
-        logger.info(f"  - Created {result['nodes_created']} nodes")
-    finally:
-        temp_path.unlink()
-
-
-def test_models():
-    """Test that models are properly defined."""
-    from backend.models import QueryRequest, HealthResponse
-
-    # Test QueryRequest
-    qr = QueryRequest(question="test question")
-    assert qr.question == "test question"
-
-    # Test HealthResponse
-    hr = HealthResponse(status="ok", backend="test", datastore="memory", datastore_connected=True)
-    assert hr.status == "ok"
-
-    logger.info("✓ Models test passed")
+    def test_heuristic_inference(self):
+        records = sanitize_records([
+            {"employee_id": i, "name": f"person-{i}", "department": dept, "salary": 1000 + i}
+            for i, dept in enumerate(["HR", "Engineering", "HR", "Sales"] * 5)
+        ])
+        schema = heuristic_table_schema("employees", records)
+        self.assertEqual(schema["id_column"], "employee_id")
+        self.assertEqual(schema["name_column"], "name")
+        self.assertIn("department", schema["categorical_nodes"])
+        self.assertNotIn("salary", schema["categorical_nodes"])  # numeric stays a property
+        self.assertEqual(schema["primary_label"], "Employees")
 
 
-def main():
-    """Run all tests."""
-    print("\n" + "="*60)
-    print("Testing Local LLM Entity Extraction Implementation")
-    print("="*60 + "\n")
+class TestIngestionPipelines(unittest.TestCase):
+    """End-to-end ingestion against the in-memory graph store."""
 
-    tests = [
-        ("Config", test_config),
-        ("LLM Extractor", test_llm_extractor),
-        ("LLM Prompt Generation", test_llm_extractor_prompt_generation),
-        ("Graph Store with LLM", test_graph_store_ingest_with_llm),
-        ("Ingestion with LLM", test_ingestion_with_llm_flag),
-        ("Ingestion without LLM (Fallback)", test_ingestion_without_llm),
-        ("Models", test_models),
-    ]
+    def setUp(self):
+        self.store = GraphStore("redis://nowhere:0", use_falkordb=False)
+        self.tmp = TemporaryDirectory()
 
-    passed = 0
-    failed = 0
+    def tearDown(self):
+        self.tmp.cleanup()
 
-    for test_name, test_func in tests:
-        try:
-            print(f"Running: {test_name}...")
-            test_func()
-            passed += 1
-        except Exception as e:
-            logger.error(f"✗ {test_name} failed: {e}")
-            import traceback
-            traceback.print_exc()
-            failed += 1
-        print()
+    def _write(self, name: str, content: str) -> Path:
+        path = Path(self.tmp.name) / name
+        path.write_text(content, encoding="utf-8")
+        return path
 
-    print("="*60)
-    print(f"Results: {passed} passed, {failed} failed")
-    print("="*60 + "\n")
+    def test_csv_goes_through_tabular_pipeline(self):
+        path = self._write("team.csv", (
+            "employee_id,name,department\n"
+            "1,Ada,Research\n"
+            "2,Grace,Research\n"
+            "3,Linus,Engineering\n"
+        ))
+        result = ingest_file(self.store, path, "team.csv", graph_name="test")
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("Team", result["detail"])  # primary label from title
 
-    if failed == 0:
-        print("✓ All tests passed!")
-        return 0
-    else:
-        print(f"✗ {failed} test(s) failed")
-        return 1
+        schema = self.store.schema("test")
+        self.assertIn("Team", schema["labels"])
+        self.assertIn("Department", schema["labels"])
+        self.assertIn("HAS_DEPARTMENT", schema["relationship_types"])
+        # Shared category values merge into single nodes: 3 rows, 2 departments.
+        self.assertEqual(schema["node_count"], 1 + 3 + 2)  # Document + rows + categories
+
+    def test_markdown_goes_through_document_pipeline(self):
+        path = self._write("notes.md", "# Title\n\nA paragraph about graphs.\n\nAnother one.")
+        result = ingest_file(self.store, path, "notes.md", graph_name="docs")
+        self.assertEqual(result["status"], "ok")
+        schema = self.store.schema("docs")
+        self.assertIn("Document", schema["labels"])
+        self.assertIn("Chunk", schema["labels"])
+        self.assertIn("CONTAINS", schema["relationship_types"])
+
+    def test_forced_document_mode_for_csv(self):
+        path = self._write("tiny.csv", "a,b\n1,2\n3,4\n")
+        ingest_file(self.store, path, "tiny.csv", graph_name="forced", mode="document")
+        schema = self.store.schema("forced")
+        # Document pipeline: chunked text, no typed entity nodes from rows.
+        self.assertIn("Chunk", schema["labels"])
+        self.assertNotIn("Tiny", schema["labels"])
+
+    def test_unsupported_extension_rejected(self):
+        path = self._write("data.bin", "x")
+        with self.assertRaises(ValueError):
+            ingest_file(self.store, path, "data.bin", graph_name="test")
 
 
 if __name__ == "__main__":
-    import sys
-    sys.exit(main())
+    unittest.main()
 
+
+class TestLLMRuntime(unittest.TestCase):
+    def test_configure_and_describe(self):
+        from backend.services.llm_runtime import LLMRuntime
+
+        runtime = LLMRuntime()
+        state = runtime.configure(provider="ollama", model="gemma3:4b")
+        self.assertEqual(state["provider"], "ollama")
+        self.assertEqual(state["model"], "gemma3:4b")
+        self.assertIn("ollama", state["supported_providers"])
+
+        client = runtime.client()
+        self.assertEqual(client.provider, "ollama")
+        self.assertEqual(client.model, "gemma3:4b")
+
+    def test_configure_rejects_unknown_provider(self):
+        from backend.core.llm import LLMError
+        from backend.services.llm_runtime import LLMRuntime
+
+        runtime = LLMRuntime()
+        with self.assertRaises(LLMError):
+            runtime.configure(provider="skynet", model="t-800")
+        with self.assertRaises(LLMError):
+            runtime.configure(provider="ollama", model="")
+
+    def test_switch_provider_drops_stale_credentials(self):
+        from backend.services.llm_runtime import LLMRuntime
+
+        runtime = LLMRuntime()
+        runtime.configure(provider="openai", model="gpt-4o", api_key="sk-test")
+        self.assertTrue(runtime.describe()["has_api_key"])
+        # Switching provider without a key must not silently reuse the old one.
+        runtime.configure(provider="ollama", model="gemma3:4b")
+        self.assertFalse(runtime.describe()["has_api_key"])
