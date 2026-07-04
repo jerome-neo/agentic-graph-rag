@@ -97,11 +97,20 @@ Respond with JSON in exactly this shape:
 class LLMExtractor:
     """Extract graph structure from text and tables using the configured LLM."""
 
-    def __init__(self, client: Optional[LLMClient] = None) -> None:
+    def __init__(self, client: Optional[LLMClient] = None, runtime: Any = None) -> None:
+        # ``runtime`` (an LLMRuntime) wins over a fixed client, so provider/model
+        # switches from the UI apply to subsequent ingestions too.
         self._client = client
+        self._runtime = runtime
         self._init_failed = False
 
     def _get_client(self) -> Optional[LLMClient]:
+        if self._runtime is not None:
+            try:
+                return self._runtime.client()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("LLM extractor unavailable: %s", exc)
+                return None
         if self._client is None and not self._init_failed:
             try:
                 self._client = create_llm_client()

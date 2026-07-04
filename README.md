@@ -14,10 +14,17 @@ grounding every answer in the graph.
   (`backend/core/llm.py`). Switch between **OpenAI**, **Anthropic (Claude)**,
   **Ollama**, or **any OpenAI-compatible endpoint** (Groq, OpenRouter, Together,
   vLLM, LM Studio…) with two environment variables. No code changes.
+- **Switch models at runtime, from the UI** — the sidebar's Model panel lists
+  the models installed on your Ollama server and lets you swap provider/model
+  (or paste an API key for a hosted provider) while the app is running; the
+  agent, ingestion, and memory all pick up the change on their next call.
 - **Modern agent loop** — native tool calling (function calling) with proper
   conversation-state accumulation, plus an automatic structured-JSON fallback for
-  local models that don't support tools. Read-only Cypher validation, error
-  self-correction, and capped retries.
+  local models that don't support tools. The live graph schema is injected up
+  front, with read-only Cypher validation, error self-correction, and capped retries.
+- **Conversation memory that scales** — recent turns are replayed verbatim;
+  older turns are folded into a rolling LLM-generated summary so long chats
+  keep their context without unbounded prompts.
 - **Ingest any data shape** — `csv`, `xlsx`, `json`, `pdf`, `docx`, `pptx`, `md`,
   `html`, `xml`, `epub`, `txt` and more:
   - **Tabular data** becomes a typed entity graph: the LLM (or a cardinality
@@ -50,13 +57,19 @@ Then open:
 
 ## Choosing a model
 
-Set two or three variables — that's the whole switch:
+**From the UI:** open the sidebar's **Model** panel — pick any model installed
+on your Ollama server from the dropdown, or choose a hosted provider and enter
+its API key. Changes apply immediately, no restart.
+
+**From the environment** (sets the startup default) — two or three variables:
 
 ```bash
 # Local via Ollama (default)
 LLM_PROVIDER=ollama
 LLM_MODEL=llama3.1:8b            # any tool-capable model; others fall back to JSON planning
-LLM_BASE_URL=http://localhost:11434
+# LLM_BASE_URL: leave unset under docker compose (defaults to
+# http://host.docker.internal:11434 so the container reaches your host's
+# Ollama). Only set it for non-Docker runs or a remote Ollama server.
 
 # OpenAI
 LLM_PROVIDER=openai
@@ -93,30 +106,46 @@ Full reference: [docs/configuration.md](docs/configuration.md).
 
 ## Local development
 
+This project uses [uv](https://docs.astral.sh/uv/) for dependency management
+(`pyproject.toml` + `uv.lock`).
+
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+# Install uv once (macOS/Linux)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Create .venv and install all locked dependencies (incl. the dev group)
+uv sync --group dev
+
+# Activate the environment...
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+# ...or skip activation and prefix every command with `uv run` instead.
 
 # Start FalkorDB (or run the full compose stack and stop backend/frontend)
 docker compose up -d falkordb
 export FALKORDB_URL=redis://localhost:6380/0
+export LLM_BASE_URL=http://localhost:11434   # local Ollama (non-Docker run)
 
-uvicorn backend.main:app --reload --port 8000
-BACKEND_URL=http://localhost:8000 streamlit run frontend/app.py
+# Run the backend and frontend
+uv run uvicorn backend.main:app --reload --port 8000
+BACKEND_URL=http://localhost:8000 uv run streamlit run frontend/app.py
 ```
 
 Run the test suite:
 
 ```bash
-python -m pytest test/ -v
+PYTHONPATH=. uv run --group dev pytest test/ -v
 ```
+
+Prefer plain pip? `python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt`
+still works — `requirements.txt` mirrors the project dependencies.
 
 ## Project layout
 
 ```
 backend/
-  core/config.py        # environment-driven settings
+  core/config.py        # environment-driven settings (startup defaults)
   core/llm.py           # provider-agnostic LLM layer (OpenAI/Anthropic/Ollama/custom)
+  services/llm_runtime.py      # runtime-switchable provider/model (GET/POST /llm)
   services/agent.py     # tool-calling agent loop (+ JSON fallback) with SSE events
   services/ingestion.py # file parsing and pipeline routing
   services/llm_extractor.py    # entity extraction + table-schema inference

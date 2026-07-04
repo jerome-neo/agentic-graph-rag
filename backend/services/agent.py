@@ -174,7 +174,8 @@ Never lowercase labels or relationship types.
 - Use LIMIT unless the user asks for everything; return only the fields you need.
 - If a query fails, read the error, fix only the failing part, and never retry an identical query.
 
-Return entire nodes (RETURN n) when the user asks about entities so results can be visualised."""
+Return entire nodes (RETURN n) when the user asks about entities so results can be visualised.
+Answer with human-readable values (names, titles) — never internal ids or hashes."""
 
 JSON_FALLBACK_INSTRUCTIONS = """You cannot call tools natively. Instead, on every turn respond \
 with ONE JSON object (no markdown, no prose) matching:
@@ -193,11 +194,15 @@ with ONE JSON object (no markdown, no prose) matching:
 class AgentEngine:
     """Runs the agent loop and streams progress events."""
 
-    def __init__(self, llm_client: Optional[LLMClient] = None) -> None:
-        # Lazily created so importing the module never requires credentials.
+    def __init__(self, llm_client: Optional[LLMClient] = None, runtime: Any = None) -> None:
+        # ``runtime`` (an LLMRuntime) wins over a fixed client, so provider/model
+        # switches from the UI take effect on the next question without restart.
         self._llm_client = llm_client
+        self._runtime = runtime
 
     def _client(self) -> LLMClient:
+        if self._runtime is not None:
+            return self._runtime.client()
         if self._llm_client is None:
             self._llm_client = create_llm_client()
         return self._llm_client
@@ -222,16 +227,32 @@ class AgentEngine:
         messages = self._build_history(memory)
         messages.append(ChatMessage(role="user", content=question))
 
+        system = SYSTEM_PROMPT
+        # Hand the model the live schema up front. Small local models often
+        # skip the get_schema call and hallucinate labels without this.
+        try:
+            schema = graph.schema_for_llm(graph_name)
+            system += (
+                "\n\nCurrent graph schema (labels, properties, relationships):\n"
+                + json.dumps(schema, ensure_ascii=False, default=str)[:4000]
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not prefetch schema: %s", exc)
+        summary = memory.get_summary()
+        if summary:
+            system += f"\n\nSummary of the earlier conversation with this user:\n{summary}"
+
         final_answer = ""
         try:
-            runner = self._run_tool_loop(client, ctx, messages, max_iterations)
+            runner = self._run_tool_loop(client, ctx, messages, max_iterations, system=system)
             for event in runner:
                 if event["type"] == "final_answer":
                     final_answer = event["content"]
                 yield event
         except ToolsNotSupportedError:
             logger.info("Model %s rejected native tools; using JSON planning fallback", client.model)
-            for event in self._run_json_loop(client, ctx, question, memory, max_iterations):
+            for event in self._run_json_loop(client, ctx, question, memory, max_iterations,
+                                             system=system):
                 if event["type"] == "final_answer":
                     final_answer = event["content"]
                 yield event
@@ -258,12 +279,13 @@ class AgentEngine:
         ctx: AgentContext,
         messages: list[ChatMessage],
         max_iterations: int,
+        system: str = SYSTEM_PROMPT,
     ) -> Generator[dict[str, Any], None, None]:
         tools = [tool.spec for tool in AGENT_TOOLS]
 
         for iteration in range(1, max_iterations + 1):
             logger.debug("Agent iteration %d/%d", iteration, max_iterations)
-            response = client.complete(messages, system=SYSTEM_PROMPT, tools=tools)
+            response = client.complete(messages, system=system, tools=tools)
 
             if response.stop_reason == "refusal":
                 yield {"type": "final_answer",
@@ -350,9 +372,10 @@ class AgentEngine:
         question: str,
         memory: BaseMemory,
         max_iterations: int,
+        system: str = SYSTEM_PROMPT,
     ) -> Generator[dict[str, Any], None, None]:
         steps: list[str] = []
-        system = f"{SYSTEM_PROMPT}\n\n{JSON_FALLBACK_INSTRUCTIONS}"
+        system = f"{system}\n\n{JSON_FALLBACK_INSTRUCTIONS}"
 
         for _ in range(max_iterations):
             context_parts = [f"Conversation history:\n{memory.get_context()}"]

@@ -32,6 +32,35 @@ class TestMemory(unittest.TestCase):
         memory.clear()
         self.assertEqual(len(memory.get_messages()), 0)
 
+    def test_rolling_summarization(self):
+        seen: list[str] = []
+
+        def summarizer(text: str) -> str:
+            seen.append(text)
+            return "SUMMARY: earlier chat about pokemon"
+
+        memory = InMemoryMemory(summarizer=summarizer, keep_recent=4)
+        for i in range(8):
+            memory.add_message("user" if i % 2 == 0 else "assistant", f"message {i}")
+
+        # Recent window stays bounded; older turns are folded into the summary.
+        self.assertEqual(len(memory.get_messages()), 4)
+        self.assertEqual(len(memory.get_all_messages()), 8)
+        self.assertIn("SUMMARY", memory.get_summary())
+        self.assertIn("SUMMARY", memory.get_context())
+        self.assertIn("message 7", memory.get_context())
+        self.assertTrue(seen)  # summarizer actually ran
+
+    def test_summarizer_failure_falls_back_to_truncation(self):
+        def broken(_: str) -> str:
+            raise RuntimeError("model offline")
+
+        memory = InMemoryMemory(summarizer=broken, keep_recent=2)
+        for i in range(6):
+            memory.add_message("user", f"fact number {i}")
+        self.assertEqual(len(memory.get_messages()), 2)
+        self.assertIn("fact number", memory.get_summary())  # truncation fallback
+
     def test_memory_manager(self):
         manager = MemoryManager()
         mem = manager.get_memory("session123")

@@ -161,3 +161,38 @@ class TestIngestionPipelines(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLLMRuntime(unittest.TestCase):
+    def test_configure_and_describe(self):
+        from backend.services.llm_runtime import LLMRuntime
+
+        runtime = LLMRuntime()
+        state = runtime.configure(provider="ollama", model="gemma3:4b")
+        self.assertEqual(state["provider"], "ollama")
+        self.assertEqual(state["model"], "gemma3:4b")
+        self.assertIn("ollama", state["supported_providers"])
+
+        client = runtime.client()
+        self.assertEqual(client.provider, "ollama")
+        self.assertEqual(client.model, "gemma3:4b")
+
+    def test_configure_rejects_unknown_provider(self):
+        from backend.core.llm import LLMError
+        from backend.services.llm_runtime import LLMRuntime
+
+        runtime = LLMRuntime()
+        with self.assertRaises(LLMError):
+            runtime.configure(provider="skynet", model="t-800")
+        with self.assertRaises(LLMError):
+            runtime.configure(provider="ollama", model="")
+
+    def test_switch_provider_drops_stale_credentials(self):
+        from backend.services.llm_runtime import LLMRuntime
+
+        runtime = LLMRuntime()
+        runtime.configure(provider="openai", model="gpt-4o", api_key="sk-test")
+        self.assertTrue(runtime.describe()["has_api_key"])
+        # Switching provider without a key must not silently reuse the old one.
+        runtime.configure(provider="ollama", model="gemma3:4b")
+        self.assertFalse(runtime.describe()["has_api_key"])

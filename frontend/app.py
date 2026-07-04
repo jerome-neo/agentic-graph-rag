@@ -154,6 +154,92 @@ with st.sidebar:
 
     st.divider()
 
+    # --- Model selection ----------------------------------------------------
+    st.markdown("#### Model")
+    llm_state = fetch_json("/llm", default={}) or {}
+    provider_options = llm_state.get("supported_providers") or [
+        "ollama", "openai", "anthropic", "openai_compatible",
+    ]
+    active_provider = llm_state.get("provider", provider_options[0])
+    active_model = llm_state.get("model", "")
+
+    provider = st.selectbox(
+        "Provider",
+        options=provider_options,
+        index=provider_options.index(active_provider) if active_provider in provider_options else 0,
+        format_func=lambda p: {
+            "ollama": "Ollama (local)",
+            "openai": "OpenAI",
+            "anthropic": "Anthropic (Claude)",
+            "openai_compatible": "OpenAI-compatible (Groq, vLLM, …)",
+        }.get(p, p),
+    )
+
+    api_key_input: str | None = None
+    base_url_input: str | None = None
+
+    if provider == "ollama":
+        ollama_models = llm_state.get("ollama_models") or []
+        if ollama_models:
+            model_index = (
+                ollama_models.index(active_model) if active_model in ollama_models else 0
+            )
+            model = st.selectbox("Model", options=ollama_models, index=model_index,
+                                 help="Models installed on your Ollama server.")
+        else:
+            model = st.text_input("Model", value=active_model or "llama3.1:8b")
+            st.caption("⚠ Could not list local models — is Ollama reachable from the backend?")
+        with st.expander("Advanced"):
+            base_url_input = st.text_input(
+                "Ollama URL",
+                value=llm_state.get("base_url") or "",
+                placeholder="http://host.docker.internal:11434",
+                help="From Docker, use host.docker.internal to reach Ollama on this machine.",
+            ) or None
+    else:
+        suggested = {
+            "openai": "gpt-4o-mini",
+            "anthropic": "claude-opus-4-8",
+            "openai_compatible": "",
+        }.get(provider, "")
+        model = st.text_input(
+            "Model",
+            value=active_model if provider == active_provider else suggested,
+        )
+        key_unchanged = provider == active_provider and llm_state.get("has_api_key")
+        api_key_input = st.text_input(
+            "API key",
+            type="password",
+            placeholder="unchanged" if key_unchanged else "required",
+        ) or None
+        if provider == "openai_compatible":
+            base_url_input = st.text_input(
+                "Base URL",
+                value=(llm_state.get("base_url") or "") if provider == active_provider else "",
+                placeholder="https://api.groq.com/openai/v1",
+            ) or None
+
+    switching = provider != active_provider or model != active_model
+    if st.button("Apply model", use_container_width=True,
+                 disabled=not model or (not switching and not api_key_input and not base_url_input)):
+        try:
+            response = api_post("/llm", timeout=30, json={
+                "provider": provider,
+                "model": model,
+                "api_key": api_key_input,
+                "base_url": base_url_input,
+            })
+            if response.status_code == 400:
+                st.error(response.json().get("detail", "Invalid model configuration"))
+            else:
+                response.raise_for_status()
+                st.success(f"Now using {provider} · {model}")
+                st.rerun()
+        except Exception as exc:
+            st.error(f"Could not switch model: {exc}")
+
+    st.divider()
+
     # --- Graph selection --------------------------------------------------
     st.markdown("#### Knowledge graph")
     graphs = fetch_json("/graphs", default=[]) or []

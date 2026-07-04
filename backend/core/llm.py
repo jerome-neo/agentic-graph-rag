@@ -405,45 +405,56 @@ class AnthropicClient(LLMClient):
 # Factory
 # --------------------------------------------------------------------------
 
-def create_llm_client(settings: Optional[Settings] = None) -> LLMClient:
-    """Build the configured LLM client from application settings."""
-    settings = settings or get_settings()
-    provider = settings.llm_provider
-
+def build_llm_client(
+    provider: str,
+    model: str,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    max_tokens: int = 8192,
+) -> LLMClient:
+    """Build an LLM client from explicit parameters (runtime-switchable)."""
     if provider == "anthropic":
-        return AnthropicClient(
-            model=settings.llm_model,
-            api_key=settings.llm_api_key,
-            max_tokens=settings.llm_max_tokens,
-        )
+        return AnthropicClient(model=model, api_key=api_key, max_tokens=max_tokens)
 
     if provider == "ollama":
-        base_url = (settings.llm_base_url or "http://localhost:11434").rstrip("/")
-        if not base_url.endswith("/v1"):
-            base_url = f"{base_url}/v1"
+        url = (base_url or "http://localhost:11434").rstrip("/")
+        if not url.endswith("/v1"):
+            url = f"{url}/v1"
         return OpenAICompatibleClient(
-            model=settings.llm_model,
+            model=model,
             api_key="ollama",
-            base_url=base_url,
-            max_tokens=settings.llm_max_tokens,
+            base_url=url,
+            max_tokens=max_tokens,
             provider_name="ollama",
         )
 
     if provider == "openai_compatible":
-        if not settings.llm_base_url:
-            raise LLMError("LLM_BASE_URL is required for LLM_PROVIDER=openai_compatible")
+        if not base_url:
+            raise LLMError("A base URL is required for provider 'openai_compatible'")
         return OpenAICompatibleClient(
-            model=settings.llm_model,
-            api_key=settings.llm_api_key,
-            base_url=settings.llm_base_url,
-            max_tokens=settings.llm_max_tokens,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            max_tokens=max_tokens,
             provider_name="openai_compatible",
         )
 
     # Default: first-party OpenAI API.
     return OpenAICompatibleClient(
+        model=model,
+        api_key=api_key,
+        max_tokens=max_tokens,
+        provider_name="openai",
+    )
+
+
+def create_llm_client(settings: Optional[Settings] = None) -> LLMClient:
+    """Build the configured LLM client from application settings."""
+    settings = settings or get_settings()
+    return build_llm_client(
+        provider=settings.llm_provider,
         model=settings.llm_model,
         api_key=settings.llm_api_key,
+        base_url=settings.llm_base_url,
         max_tokens=settings.llm_max_tokens,
-        provider_name="openai",
     )

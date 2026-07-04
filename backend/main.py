@@ -11,10 +11,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
 from backend.core.config import get_settings
-from backend.core.llm import create_llm_client
+from backend.core.llm import LLMError
 from backend.models import (
     ConfigResponse,
     HealthResponse,
+    LLMConfigRequest,
+    LLMStatusResponse,
     QueryRequest,
     SchemaResponse,
     UploadItemResponse,
@@ -24,7 +26,8 @@ from backend.services.agent import AgentEngine
 from backend.services.graph_store import GraphStore
 from backend.services.ingestion import SUPPORTED_EXTENSIONS, ingest_file, is_supported
 from backend.services.llm_extractor import LLMExtractor
-from backend.services.memory import MemoryManager
+from backend.services.llm_runtime import LLMRuntime
+from backend.services.memory import InMemoryMemory, MemoryManager
 
 logger = logging.getLogger(__name__)
 
@@ -34,12 +37,18 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings.uploads_path.mkdir(parents=True, exist_ok=True)
+    llm_runtime = LLMRuntime()
+
+    def summarize(text: str) -> str:
+        return llm_runtime.summarize(text)
+
+    app.state.llm_runtime = llm_runtime
     app.state.graph_store = GraphStore(settings.falkordb_url, use_falkordb=settings.use_falkordb)
-    app.state.memory_manager = MemoryManager()
-    app.state.agent_engine = AgentEngine()
+    app.state.memory_manager = MemoryManager(summarizer=summarize)
+    app.state.agent_engine = AgentEngine(runtime=llm_runtime)
     # The extractor resolves its LLM client lazily, so constructing it here is
     # safe even when no provider is reachable yet.
-    app.state.llm_extractor = LLMExtractor() if settings.llm_extraction else None
+    app.state.llm_extractor = LLMExtractor(runtime=llm_runtime) if settings.llm_extraction else None
     yield
 
 
@@ -71,6 +80,10 @@ def get_agent_engine(request: Request) -> AgentEngine:
     return request.app.state.agent_engine
 
 
+def get_llm_runtime(request: Request) -> LLMRuntime:
+    return request.app.state.llm_runtime
+
+
 @app.get("/")
 def root() -> dict[str, str]:
     return {"message": "graph-rag backend is running"}
@@ -87,13 +100,44 @@ def health(graph: GraphStore = Depends(get_graph_store)) -> HealthResponse:
 
 
 @app.get("/config", response_model=ConfigResponse)
-def config() -> ConfigResponse:
+def config(runtime: LLMRuntime = Depends(get_llm_runtime)) -> ConfigResponse:
     """Expose the active (non-secret) LLM configuration for the UI."""
+    active = runtime.describe()
     return ConfigResponse(
-        llm_provider=settings.llm_provider,
-        llm_model=settings.llm_model,
+        llm_provider=active["provider"],
+        llm_model=active["model"],
         llm_extraction=settings.llm_extraction,
         supported_extensions=sorted(ext.lstrip(".") for ext in SUPPORTED_EXTENSIONS),
+    )
+
+
+@app.get("/llm", response_model=LLMStatusResponse)
+def llm_status(runtime: LLMRuntime = Depends(get_llm_runtime)) -> LLMStatusResponse:
+    """Active LLM configuration plus models discoverable from Ollama."""
+    return LLMStatusResponse(
+        **runtime.describe(),
+        ollama_models=runtime.list_ollama_models(),
+    )
+
+
+@app.post("/llm", response_model=LLMStatusResponse)
+def llm_configure(
+    payload: LLMConfigRequest,
+    runtime: LLMRuntime = Depends(get_llm_runtime),
+) -> LLMStatusResponse:
+    """Switch the active provider/model at runtime — no restart required."""
+    try:
+        runtime.configure(
+            provider=payload.provider,
+            model=payload.model,
+            api_key=payload.api_key,
+            base_url=payload.base_url,
+        )
+    except LLMError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return LLMStatusResponse(
+        **runtime.describe(),
+        ollama_models=runtime.list_ollama_models(),
     )
 
 
@@ -189,6 +233,8 @@ def get_session_messages(
     memory_mgr: MemoryManager = Depends(get_memory_manager),
 ):
     memory = memory_mgr.get_memory(session_id)
+    if isinstance(memory, InMemoryMemory):
+        return memory.get_all_messages()
     return memory.get_messages()
 
 
@@ -196,15 +242,18 @@ def get_session_messages(
 def autolabel_session(
     session_id: str,
     memory_mgr: MemoryManager = Depends(get_memory_manager),
+    runtime: LLMRuntime = Depends(get_llm_runtime),
 ):
     """Generate a short session title from the first question."""
     memory = memory_mgr.get_memory(session_id)
-    messages = memory.get_messages()
+    messages = (
+        memory.get_all_messages() if isinstance(memory, InMemoryMemory) else memory.get_messages()
+    )
     if not messages:
         return {"title": memory.get_title()}
 
     try:
-        client = create_llm_client()
+        client = runtime.client()
         first_question = messages[0]["content"]
         title = client.complete_text(
             "Generate an extremely short 3-4 word title for a chat conversation "
