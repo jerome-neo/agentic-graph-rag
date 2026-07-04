@@ -2,10 +2,9 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-import re
 
 from backend.services.graph_store import GraphStore
-from backend.services.tabular_schema import TableSchema
+from backend.services.tabular_schema import TableSchema, sanitize_records, sanitize_schema
 
 # 1. Define the Schema Layout
 pokemon_schema: TableSchema = {
@@ -50,15 +49,6 @@ evolution_schema: TableSchema = {
     }
 }
 
-def clean_property_key(key: str) -> str:
-    """Normalizes spreadsheet columns into valid Cypher identifier property keys."""
-    # Remove special punctuation/brackets and convert to lowercase snake_case
-    clean = re.sub(r'[^a-zA-Z0-9_]', '_', str(key).strip())
-    # Strip double underscores that might occur from punctuation
-    clean = re.sub(r'_+', '_', clean)
-    return clean.strip('_')
-
-
 def ingest_csv_file(
         graph_store: Any,
         relative_path: str,
@@ -78,56 +68,8 @@ def ingest_csv_file(
     # Load file with pandas, ensuring no spaces are left around column names
     df = pd.read_csv(file_path, skipinitialspace=True)
 
-    sanitized_rows: list[dict[str, Any]] = []
-
-    for row in df.to_dict(orient="records"):
-        clean_row = {}
-        for raw_k, raw_v in row.items():
-            if pd.isna(raw_v) or raw_v is None:
-                continue
-
-            # 1. Guarantee valid Cypher keys (no spaces or special chars in properties)
-            k = clean_property_key(raw_k)
-            if not k:
-                continue
-
-            # 2. String handling
-            if isinstance(raw_v, str):
-                v_str = raw_v.strip().replace('\x00', '')  # Safeguard from NUL bytes
-                if v_str.lower() in ["", "none", "nan", "null", "undefined"]:
-                    continue
-                clean_row[k] = v_str
-
-            # 3. Numeric type conversion: FORCE NumPy numbers to native Python numbers
-            elif hasattr(raw_v, "item"):  # True for numpy primitives (e.g. np.int64, np.float64)
-                native_val = raw_v.item()
-                if pd.isna(native_val):
-                    continue
-                clean_row[k] = native_val
-
-            elif isinstance(raw_v, (int, float)):
-                clean_row[k] = raw_v
-
-            elif isinstance(raw_v, bool):
-                clean_row[k] = raw_v
-
-            else:
-                # Catch-all fallback for nested arrays/lists
-                clean_row[k] = str(raw_v)
-
-        if clean_row:
-            sanitized_rows.append(clean_row)
-
-    # Re-map your internal configuration schemas dynamically to match sanitized keys
-    sanitized_schema = {
-        "primary_label": schema["primary_label"],
-        "id_column": clean_property_key(schema["id_column"]),
-        "name_column": clean_property_key(schema["name_column"]),
-        "categorical_nodes": {clean_property_key(col): target for col, target in
-                              schema.get("categorical_nodes", {}).items()},
-        "relationship_types": {clean_property_key(col): rel for col, rel in
-                               schema.get("relationship_types", {}).items()}
-    }
+    sanitized_rows = sanitize_records(df.to_dict(orient="records"))
+    sanitized_schema = sanitize_schema(schema)
 
     # Pipeline ingestion handoff
     nodes, edges = graph_store.ingest_tabular_document(

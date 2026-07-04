@@ -53,6 +53,13 @@ class UploadResponse(BaseModel):
     total_edges: int = 0
 
 
+class ConfigResponse(BaseModel):
+    llm_provider: str
+    llm_model: str
+    llm_extraction: bool
+    supported_extensions: list[str] = Field(default_factory=list)
+
+
 class HealthResponse(BaseModel):
     status: str
     backend: str

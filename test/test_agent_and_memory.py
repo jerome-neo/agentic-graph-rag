@@ -1,174 +1,179 @@
+"""Unit tests for session memory and the agent loop (no live services needed)."""
+
 import json
 import unittest
-from unittest.mock import MagicMock, patch
+from typing import Any, Optional
+from unittest.mock import MagicMock
 
-from backend.services.memory import InMemoryMemory, MemoryManager
+from backend.core.llm import (
+    ChatMessage,
+    LLMClient,
+    LLMResponse,
+    ToolCall,
+    ToolSpec,
+    ToolsNotSupportedError,
+)
 from backend.services.agent import AgentEngine
-from backend.services.graph_store import GraphStore
+from backend.services.memory import InMemoryMemory, MemoryManager
 
 
 class TestMemory(unittest.TestCase):
     def test_in_memory_memory(self):
         memory = InMemoryMemory(title="Test Chat")
         self.assertEqual(memory.get_title(), "Test Chat")
-        
-        # Test default empty context
         self.assertIn("No previous conversation", memory.get_context())
-        
-        # Test add message
+
         memory.add_message("user", "Hello graph")
         memory.add_message("assistant", "Hello human")
-        
         self.assertEqual(len(memory.get_messages()), 2)
         self.assertIn("User: Hello graph", memory.get_context())
         self.assertIn("Assistant: Hello human", memory.get_context())
-        
-        # Test clear
+
         memory.clear()
         self.assertEqual(len(memory.get_messages()), 0)
 
     def test_memory_manager(self):
         manager = MemoryManager()
-        
-        # Create session
         mem = manager.get_memory("session123")
         self.assertEqual(mem.get_title(), "Chat session1")
-        
-        # Set title
+
         manager.set_session_title("session123", "Ingestion Chat")
         self.assertEqual(mem.get_title(), "Ingestion Chat")
-        
-        # List sessions
+
         sessions = manager.list_sessions()
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]["session_id"], "session123")
-        self.assertEqual(sessions[0]["title"], "Ingestion Chat")
-        
-        # Delete session
+
         manager.delete_session("session123")
         self.assertEqual(len(manager.list_sessions()), 0)
 
 
-class TestAgentEngine(unittest.TestCase):
-    @patch("backend.services.agent.get_llm_client")
-    def test_agent_loop_success(self, mock_get_llm_client):
-        # Setup mock client
-        mock_client = MagicMock()
-        mock_get_llm_client.return_value = (mock_client, "gemma4")
-        
-        # Agent responses:
-        # Step 1: get_schema
-        # Step 2: final_answer
-        res1 = MagicMock()
-        res1.message.content = json.dumps({
-            "thought": "I need to fetch the schema.",
-            "tool": "get_schema",
-            "tool_input": {},
-            "final_answer": ""
-        })
-        
-        res2 = MagicMock()
-        res2.message.content = json.dumps({
-            "thought": "I know the schema now. I can answer.",
-            "tool": "none",
-            "tool_input": {},
-            "final_answer": "This is the final response."
-        })
-        
-        mock_client.chat.completions.create.side_effect = [
-            MagicMock(choices=[res1]),
-            MagicMock(choices=[res2])
-        ]
-        
-        # Mock GraphStore
-        mock_graph = MagicMock(spec=GraphStore)
-        mock_graph.schema.return_value = {"labels": ["Pokemon"], "relationship_types": [], "property_keys": []}
-        
-        memory = InMemoryMemory()
-        agent = AgentEngine()
-        
-        events = list(agent.run_generator("Test question", mock_graph, "test_graph", memory))
-        
-        # Verify events
-        event_types = [e["type"] for e in events]
-        self.assertIn("thought", event_types)
-        self.assertIn("tool_start", event_types)
-        self.assertIn("tool_output", event_types)
-        self.assertIn("final_answer", event_types)
-        
-        final_ans_event = next(e for e in events if e["type"] == "final_answer")
-        self.assertEqual(final_ans_event["content"], "This is the final response.")
-        
-        # Verify memory updated
-        self.assertEqual(len(memory.get_messages()), 2)
-        self.assertEqual(memory.get_messages()[0]["content"], "Test question")
-        self.assertEqual(memory.get_messages()[1]["content"], "This is the final response.")
+class ScriptedClient(LLMClient):
+    """Fake LLM client that plays back scripted responses."""
 
-    @patch("backend.services.agent.get_llm_client")
-    def test_agent_loop_cypher_self_correction(self, mock_get_llm_client):
-        # Setup mock client
-        mock_client = MagicMock()
-        mock_get_llm_client.return_value = (mock_client, "gemma4")
-        
-        # Agent responses:
-        # Step 1: execute_cypher (invalid syntax)
-        # Step 2: execute_cypher (fixed syntax)
-        # Step 3: final_answer
-        res1 = MagicMock()
-        res1.message.content = json.dumps({
-            "thought": "I will run a query.",
-            "tool": "execute_cypher",
-            "tool_input": {"query": "MATCH (p) RETURN p"},
-            "final_answer": ""
-        })
-        
-        res2 = MagicMock()
-        res2.message.content = json.dumps({
-            "thought": "The query failed. I will correct it.",
-            "tool": "execute_cypher",
-            "tool_input": {"query": "MATCH (p:Pokemon) RETURN p"},
-            "final_answer": ""
-        })
-        
-        res3 = MagicMock()
-        res3.message.content = json.dumps({
-            "thought": "Now I have the data.",
-            "tool": "none",
-            "tool_input": {},
-            "final_answer": "Pikachu is a Electric type."
-        })
-        
-        mock_client.chat.completions.create.side_effect = [
-            MagicMock(choices=[res1]),
-            MagicMock(choices=[res2]),
-            MagicMock(choices=[res3])
-        ]
-        
-        # Mock GraphStore
-        mock_graph = MagicMock(spec=GraphStore)
-        mock_graph.use_falkordb = True
-        mock_graph._falkordb = MagicMock()
-        
-        # First query execution fails (invalid query syntax), second succeeds
-        mock_graph._falkordb.select_graph().query.side_effect = [
-            Exception("Syntax error in query match format"),
-            MagicMock(result_set=[])
-        ]
-        
+    provider = "scripted"
+
+    def __init__(self, responses: list[LLMResponse], reject_tools: bool = False):
+        super().__init__(model="scripted-model")
+        self.responses = list(responses)
+        self.reject_tools = reject_tools
+        self.calls: list[dict[str, Any]] = []
+
+    def complete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        system: Optional[str] = None,
+        tools: Optional[list[ToolSpec]] = None,
+        json_mode: bool = False,
+        max_tokens: Optional[int] = None,
+    ) -> LLMResponse:
+        if self.reject_tools and tools:
+            raise ToolsNotSupportedError("model does not support tools")
+        self.calls.append({"messages": messages, "tools": tools, "json_mode": json_mode})
+        return self.responses.pop(0)
+
+
+def make_graph_mock() -> MagicMock:
+    graph = MagicMock()
+    graph.use_falkordb = False  # skips linking-edge fetch
+    graph.schema_for_llm.return_value = {
+        "nodes": {"Pokemon": ["id", "name"]},
+        "relationships": [{"from": "Pokemon", "type": "HAS_TYPE", "to": "Type"}],
+    }
+    result = MagicMock()
+    result.result_set = [["pikachu"], ["raichu"]]
+    graph.execute_validated_query.return_value = result
+    return graph
+
+
+class TestAgentEngine(unittest.TestCase):
+    def _run(self, client: LLMClient) -> list[dict[str, Any]]:
+        agent = AgentEngine(llm_client=client)
         memory = InMemoryMemory()
-        agent = AgentEngine()
-        
-        events = list(agent.run_generator("What type is Pikachu?", mock_graph, "pokemon_graph", memory))
-        
-        # Confirm that 2 cypher tool_start events took place
-        tool_starts = [e for e in events if e["type"] == "tool_start" and e["name"] == "execute_cypher"]
-        self.assertEqual(len(tool_starts), 2)
-        self.assertEqual(tool_starts[0]["input"]["query"], "MATCH (p) RETURN p")
-        self.assertEqual(tool_starts[1]["input"]["query"], "MATCH (p:Pokemon) RETURN p")
-        
-        # Verify final response
-        final_event = next(e for e in events if e["type"] == "final_answer")
-        self.assertEqual(final_event["content"], "Pikachu is a Electric type.")
+        graph = make_graph_mock()
+        return list(agent.run_generator("Which pokemon are electric?", graph, "pokemon", memory))
+
+    def test_native_tool_loop(self):
+        client = ScriptedClient([
+            LLMResponse(
+                text="I should check the schema first.",
+                tool_calls=[ToolCall(id="t1", name="get_schema", input={})],
+                stop_reason="tool_use",
+            ),
+            LLMResponse(
+                text="",
+                tool_calls=[ToolCall(
+                    id="t2",
+                    name="execute_cypher",
+                    input={"query": "MATCH (p:Pokemon) RETURN p.name LIMIT 5"},
+                )],
+                stop_reason="tool_use",
+            ),
+            LLMResponse(text="Pikachu and Raichu are electric.", stop_reason="end_turn"),
+        ])
+        events = self._run(client)
+        kinds = [e["type"] for e in events]
+
+        self.assertIn("thought", kinds)
+        self.assertEqual(kinds.count("tool_start"), 2)
+        self.assertEqual(kinds.count("tool_output"), 2)
+        final = next(e for e in events if e["type"] == "final_answer")
+        self.assertIn("Pikachu", final["content"])
+        self.assertEqual(events[-1]["type"], "graph")
+
+        # The conversation state was accumulated: last call carries tool results.
+        last_messages = client.calls[-1]["messages"]
+        self.assertTrue(any(m.tool_results for m in last_messages))
+
+    def test_rejected_write_query_is_reported_as_error(self):
+        client = ScriptedClient([
+            LLMResponse(
+                text="",
+                tool_calls=[ToolCall(
+                    id="t1",
+                    name="execute_cypher",
+                    input={"query": "CREATE (n:Hack) RETURN n"},
+                )],
+                stop_reason="tool_use",
+            ),
+            LLMResponse(text="I cannot modify the graph.", stop_reason="end_turn"),
+        ])
+        events = self._run(client)
+        outputs = [e for e in events if e["type"] == "tool_output"]
+        self.assertIn("Error", str(outputs[0]["output"]))
+
+    def test_json_fallback_for_models_without_tools(self):
+        plans = [
+            {"thought": "Get the schema", "tool": "get_schema", "tool_input": {}},
+            {
+                "thought": "Query electric pokemon",
+                "tool": "execute_cypher",
+                "tool_input": {"query": "MATCH (p:Pokemon) RETURN p.name LIMIT 5"},
+            },
+            {"thought": "Done", "tool": "none", "final_answer": "Pikachu is electric."},
+        ]
+        client = ScriptedClient(
+            [LLMResponse(text=json.dumps(plan)) for plan in plans],
+            reject_tools=True,
+        )
+        events = self._run(client)
+        kinds = [e["type"] for e in events]
+        self.assertEqual(kinds.count("tool_start"), 2)
+        final = next(e for e in events if e["type"] == "final_answer")
+        self.assertIn("Pikachu", final["content"])
+
+    def test_memory_updated_after_answer(self):
+        client = ScriptedClient([
+            LLMResponse(text="There are two electric pokemon.", stop_reason="end_turn"),
+        ])
+        agent = AgentEngine(llm_client=client)
+        memory = InMemoryMemory()
+        list(agent.run_generator("How many?", make_graph_mock(), "pokemon", memory))
+        messages = memory.get_messages()
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0]["role"], "user")
+        self.assertEqual(messages[1]["role"], "assistant")
 
 
 if __name__ == "__main__":

@@ -1,11 +1,27 @@
+"""LLM-powered knowledge extraction for ingestion.
+
+Two responsibilities, both provider-agnostic via :mod:`backend.core.llm`:
+
+1. Entity/relationship extraction from unstructured text chunks
+   (:meth:`LLMExtractor.extract_entities_and_relationships`).
+2. Graph-schema inference for tabular data
+   (:meth:`LLMExtractor.infer_table_schema`), with a cardinality-based
+   heuristic fallback when the model is unavailable or returns garbage.
+"""
+
 from __future__ import annotations
 
 import json
 import logging
-from typing import Any
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any, Optional
 
-from backend.core.llm_client import get_llm_client
+from backend.core.llm import LLMClient, create_llm_client
+from backend.services.tabular_schema import (
+    TableSchema,
+    heuristic_table_schema,
+    sanitize_schema,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -14,7 +30,7 @@ logger = logging.getLogger(__name__)
 class ExtractedEntity:
     name: str
     entity_type: str
-    properties: dict[str, Any]
+    properties: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -22,144 +38,191 @@ class ExtractedRelationship:
     source: str
     target: str
     relationship_type: str
-    properties: dict[str, Any]
+    properties: dict[str, Any] = field(default_factory=dict)
 
 
-class LLMExtractor:
-    """Extract entities and relationships from text using a local LLM or OpenAI."""
+EXTRACTION_SYSTEM = (
+    "You are an expert knowledge-graph extractor. You always output a single "
+    "valid JSON object matching the requested structure — no markdown, no prose."
+)
 
-    def __init__(self, ollama_url: str = "http://localhost:11434", model: str = "gemma3:4b") -> None:
-        self.ollama_url = ollama_url
-        self.model = model
-        self.client = None
-        self._connected = False
-        self._ensure_connection()
-
-    def _ensure_connection(self) -> None:
-        try:
-            self.client, self.model = get_llm_client()
-            # Test connection if it is local Ollama or OpenAI
-            # For simplicity, we just check that client is not None
-            if self.client is not None:
-                self._connected = True
-                logger.info(f"Initialized LLM client using model {self.model}")
-        except Exception as e:
-            logger.warning(f"Failed to initialize LLM client: {e}. Entity extraction will be skipped.")
-            self.client = None
-            self._connected = False
-
-    def is_available(self) -> bool:
-        """Check if LLM extraction is available."""
-        return self._connected and self.client is not None
-
-    def extract_entities_and_relationships(
-        self, text: str, max_length: int = 1000
-    ) -> tuple[list[ExtractedEntity], list[ExtractedRelationship]]:
-        """Extract entities and relationships from text using LLM.
-
-        Args:
-            text: Input text to extract from
-            max_length: Maximum length of text to process
-
-        Returns:
-            Tuple of (entities, relationships)
-        """
-        if not self.is_available():
-            return [], []
-
-        try:
-            # Truncate text if too long
-            truncated_text = text[:max_length] if len(text) > max_length else text
-
-            prompt = self._build_extraction_prompt(truncated_text)
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You are an expert entity and relationship extractor. You always output valid raw JSON matching the requested structure.",
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                response_format={"type": "json_object"},
-            )
-
-            result_text = response.choices[0].message.content or ""
-            entities, relationships = self._parse_extraction_result(result_text)
-            return entities, relationships
-
-        except Exception as e:
-            logger.error(f"Error during entity extraction: {e}")
-            return [], []
-
-    def _build_extraction_prompt(self, text: str) -> str:
-        """Build the prompt for entity and relationship extraction."""
-        return f"""Analyze the following text and extract entities and relationships in JSON format.
+EXTRACTION_PROMPT = """Extract the entities and relationships from the text below.
 
 Text:
 {text}
 
-Extract information in this JSON format (return only valid JSON, no markdown):
+Respond with JSON in exactly this shape:
 {{
   "entities": [
-    {{"name": "entity_name", "type": "entity_type", "properties": {{"key": "value"}}}}
+    {{"name": "entity name", "type": "EntityType", "properties": {{}}}}
   ],
   "relationships": [
-    {{"source": "entity1", "target": "entity2", "type": "relationship_type", "properties": {{"key": "value"}}}}
+    {{"source": "entity name", "target": "entity name", "type": "RELATIONSHIP_TYPE", "properties": {{}}}}
   ]
 }}
 
-Common entity types: Person, Organization, Location, Product, Concept, Event, Document
-Common relationship types: KNOWS, WORKS_FOR, LOCATED_IN, OWNS, MENTIONS, REFERENCES, PART_OF
+Guidelines:
+- Common entity types: Person, Organization, Location, Product, Concept, Event, Technology
+- Common relationship types: KNOWS, WORKS_FOR, LOCATED_IN, OWNS, PART_OF, RELATED_TO, CREATED
+- Extract only the most important entities and relationships; be precise, not exhaustive.
+- Every relationship source/target must be an entity you extracted."""
 
-Be concise and extract only the most important entities and relationships. Return valid JSON only."""
+SCHEMA_INFERENCE_PROMPT = """You are designing a property-graph model for a table.
 
-    def _parse_extraction_result(self, result_text: str) -> tuple[list[ExtractedEntity], list[ExtractedRelationship]]:
-        """Parse the LLM response to extract entities and relationships."""
+Table name: {title}
+Columns: {columns}
+Sample rows (JSON):
+{sample}
+
+Decide how to map rows onto a knowledge graph:
+- "primary_label": PascalCase label for the entity each row represents (e.g. "Employee").
+- "id_column": the column that uniquely identifies a row.
+- "name_column": the column holding a human-readable name.
+- "categorical_nodes": columns whose values are shared categories worth promoting to their own \
+nodes (low-cardinality strings like department, type, status, country). Map column -> PascalCase \
+node label. Never include free-text, numeric, or unique-per-row columns.
+- "relationship_types": for each categorical column, an UPPER_SNAKE relationship name \
+(e.g. "IN_DEPARTMENT", "HAS_TYPE").
+
+Respond with JSON in exactly this shape:
+{{
+  "primary_label": "...",
+  "id_column": "...",
+  "name_column": "...",
+  "categorical_nodes": {{"column": "Label"}},
+  "relationship_types": {{"column": "REL_NAME"}}
+}}"""
+
+
+class LLMExtractor:
+    """Extract graph structure from text and tables using the configured LLM."""
+
+    def __init__(self, client: Optional[LLMClient] = None) -> None:
+        self._client = client
+        self._init_failed = False
+
+    def _get_client(self) -> Optional[LLMClient]:
+        if self._client is None and not self._init_failed:
+            try:
+                self._client = create_llm_client()
+                logger.info(
+                    "LLM extractor using %s/%s",
+                    self._client.provider, self._client.model,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("LLM extractor unavailable: %s", exc)
+                self._init_failed = True
+        return self._client
+
+    def is_available(self) -> bool:
+        return self._get_client() is not None
+
+    # -- Unstructured text ----------------------------------------------------
+
+    def extract_entities_and_relationships(
+        self, text: str, max_length: int = 4000
+    ) -> tuple[list[ExtractedEntity], list[ExtractedRelationship]]:
+        """Extract entities and relationships from a text chunk."""
+        client = self._get_client()
+        if client is None or not text.strip():
+            return [], []
+
+        try:
+            data = client.complete_json(
+                EXTRACTION_PROMPT.format(text=text[:max_length]),
+                system=EXTRACTION_SYSTEM,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Entity extraction failed: %s", exc)
+            return [], []
+        return self._parse_extraction(data)
+
+    @staticmethod
+    def _parse_extraction(
+        data: dict[str, Any],
+    ) -> tuple[list[ExtractedEntity], list[ExtractedRelationship]]:
         entities: list[ExtractedEntity] = []
         relationships: list[ExtractedRelationship] = []
 
-        try:
-            # Try to find JSON in the response
-            import re
-            json_match = re.search(r'\{[\s\S]*}', result_text)
-            if not json_match:
-                return [], []
+        for item in data.get("entities", []) or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name", "")).strip()
+            entity_type = str(item.get("type", "")).strip()
+            if name and entity_type:
+                properties = item.get("properties")
+                entities.append(ExtractedEntity(
+                    name=name,
+                    entity_type=entity_type,
+                    properties=dict(properties) if isinstance(properties, dict) else {},
+                ))
 
-            json_str = json_match.group(0)
-            data = json.loads(json_str)
-
-            # Parse entities
-            for entity_data in data.get("entities", []):
-                if isinstance(entity_data, dict) and "name" in entity_data and "type" in entity_data:
-                    entity = ExtractedEntity(
-                        name=str(entity_data["name"]).strip(),
-                        entity_type=str(entity_data["type"]).strip(),
-                        properties=dict(entity_data.get("properties", {}))
-                    )
-                    if entity.name and entity.entity_type:  # Only add valid entities
-                        entities.append(entity)
-
-            # Parse relationships
-            for rel_data in data.get("relationships", []):
-                if isinstance(rel_data, dict) and all(k in rel_data for k in ["source", "target", "type"]):
-                    relationship = ExtractedRelationship(
-                        source=str(rel_data["source"]).strip(),
-                        target=str(rel_data["target"]).strip(),
-                        relationship_type=str(rel_data["type"]).strip(),
-                        properties=dict(rel_data.get("properties", {}))
-                    )
-                    if relationship.source and relationship.target and relationship.relationship_type:
-                        relationships.append(relationship)
-
-        except (json.JSONDecodeError, KeyError, TypeError) as e:
-            logger.debug(f"Failed to parse LLM extraction result: {e}")
+        for item in data.get("relationships", []) or []:
+            if not isinstance(item, dict):
+                continue
+            source = str(item.get("source", "")).strip()
+            target = str(item.get("target", "")).strip()
+            rel_type = str(item.get("type", "")).strip()
+            if source and target and rel_type:
+                properties = item.get("properties")
+                relationships.append(ExtractedRelationship(
+                    source=source,
+                    target=target,
+                    relationship_type=rel_type,
+                    properties=dict(properties) if isinstance(properties, dict) else {},
+                ))
 
         return entities, relationships
 
+    # -- Tabular data ----------------------------------------------------------
 
-def create_extractor(ollama_url: str = "http://localhost:11434", model: str = "gemma3:4b") -> LLMExtractor:
-    """Factory function to create an LLM extractor instance."""
-    return LLMExtractor(ollama_url=ollama_url, model=model)
+    def infer_table_schema(
+        self, title: str, records: list[dict[str, Any]], sample_size: int = 5
+    ) -> TableSchema:
+        """Infer a graph schema for a table, falling back to heuristics."""
+        fallback = heuristic_table_schema(title, records)
+        client = self._get_client()
+        if client is None or not records:
+            return fallback
+
+        columns = list(records[0].keys())
+        sample = json.dumps(records[:sample_size], ensure_ascii=False, default=str, indent=2)
+        try:
+            data = client.complete_json(
+                SCHEMA_INFERENCE_PROMPT.format(
+                    title=title, columns=", ".join(columns), sample=sample[:6000]
+                ),
+                system=EXTRACTION_SYSTEM,
+            )
+            schema = sanitize_schema({
+                "primary_label": data.get("primary_label", fallback["primary_label"]),
+                "id_column": data.get("id_column", fallback["id_column"]),
+                "name_column": data.get("name_column", fallback["name_column"]),
+                "categorical_nodes": data.get("categorical_nodes") or {},
+                "relationship_types": data.get("relationship_types") or {},
+            })
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("LLM schema inference failed (%s); using heuristic schema", exc)
+            return fallback
+
+        # Validate the LLM's choices against the actual columns.
+        column_set = set(columns)
+        if schema["id_column"] not in column_set:
+            schema["id_column"] = fallback["id_column"]
+        if schema["name_column"] not in column_set:
+            schema["name_column"] = fallback["name_column"]
+        schema["categorical_nodes"] = {
+            col: label for col, label in schema["categorical_nodes"].items() if col in column_set
+        }
+        schema["relationship_types"] = {
+            col: rel for col, rel in schema["relationship_types"].items()
+            if col in schema["categorical_nodes"]
+        }
+        for col in schema["categorical_nodes"]:
+            schema["relationship_types"].setdefault(col, f"HAS_{col.upper()}")
+        return schema
 
 
+def create_extractor(client: Optional[LLMClient] = None) -> LLMExtractor:
+    """Factory kept for backwards compatibility."""
+    return LLMExtractor(client=client)
