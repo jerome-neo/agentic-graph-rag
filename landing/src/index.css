@@ -2,17 +2,138 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --ink: #0a0a0c;
+  --panel: #121218;
+  --panel-hi: #1a1a22;
+  --seam: #26262e;
+  --signal: #bef264;
+  --signal-deep: #a3e635;
+  --wire: #38bdf8;
+  --ok: #34d399;
+  --gate: #fbbf24;
+  --abort: #fb7185;
+}
+
 html {
   color-scheme: dark;
 }
 
-/* Thin, dark scrollbars for the chat + inspector panes */
+::selection {
+  background: rgba(190, 242, 100, 0.28);
+}
+
+/* ---------------------------------------------------------------------------
+   Ambient depth — two soft light sources behind everything
+--------------------------------------------------------------------------- */
+.ambient {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(900px 500px at 12% -10%, rgba(190, 242, 100, 0.07), transparent 60%),
+    radial-gradient(1000px 600px at 105% 110%, rgba(56, 189, 248, 0.06), transparent 60%);
+}
+
+/* ---------------------------------------------------------------------------
+   Elevation system
+--------------------------------------------------------------------------- */
+@layer components {
+  /* Level-1 panel: gradient face, hairline seam, inner top highlight, deep drop */
+  .surface {
+    background: linear-gradient(180deg, #16161d 0%, #101016 100%);
+    border: 1px solid var(--seam);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.055),
+      0 24px 48px -24px rgba(0, 0, 0, 0.9),
+      0 2px 8px rgba(0, 0, 0, 0.45);
+  }
+
+  /* Level-2 raised element (cards, inputs, bubbles) */
+  .surface-2 {
+    background: linear-gradient(180deg, #1c1c24 0%, #15151c 100%);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.06),
+      0 8px 20px -10px rgba(0, 0, 0, 0.7);
+  }
+
+  /* Floating layer (popovers) — fully opaque for legibility */
+  .popover-surface {
+    background: #17171f;
+    border: 1px solid #32323c;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.07),
+      0 20px 60px -12px rgba(0, 0, 0, 0.95),
+      0 0 0 1px rgba(0, 0, 0, 0.6);
+  }
+
+  /* Signature action — chartreuse slab with physical presence */
+  .btn-signal {
+    background: linear-gradient(180deg, #d3fa82 0%, #bef264 55%, #a8e04e 100%);
+    color: #131303;
+    border: 1px solid #8fc832;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.55),
+      0 10px 26px -10px rgba(190, 242, 100, 0.5),
+      0 2px 6px rgba(0, 0, 0, 0.5);
+    transition: transform 150ms ease, box-shadow 150ms ease, filter 150ms ease;
+  }
+  .btn-signal:hover {
+    filter: brightness(1.05);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.55),
+      0 14px 32px -10px rgba(190, 242, 100, 0.6),
+      0 2px 6px rgba(0, 0, 0, 0.5);
+  }
+  .btn-signal:active {
+    transform: translateY(1px);
+    box-shadow:
+      inset 0 2px 6px rgba(0, 0, 0, 0.25),
+      0 6px 18px -10px rgba(190, 242, 100, 0.4);
+  }
+  .btn-signal:disabled {
+    filter: saturate(0.4) brightness(0.75);
+    box-shadow: none;
+  }
+
+  /* User voice bubble — same material as the CTA */
+  .bubble-user {
+    background: linear-gradient(180deg, #d3fa82 0%, #bef264 60%, #abe251 100%);
+    color: #131303;
+    border: 1px solid #8fc832;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.5),
+      0 10px 24px -12px rgba(190, 242, 100, 0.45);
+  }
+
+  .chip-active {
+    background: linear-gradient(180deg, rgba(190, 242, 100, 0.16), rgba(190, 242, 100, 0.07));
+    border-color: rgba(190, 242, 100, 0.55) !important;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      0 8px 24px -12px rgba(190, 242, 100, 0.35);
+  }
+}
+
+/* Blueprint dot-grid + vignette for the graph stage */
+.dot-grid {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 1px);
+  background-size: 22px 22px;
+  background-position: center;
+}
+.stage-vignette {
+  background: radial-gradient(120% 90% at 50% 45%, transparent 55%, rgba(0, 0, 0, 0.5) 100%);
+}
+
+/* Thin, dark scrollbars */
 .scroll-slim::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 .scroll-slim::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.25);
+  background: rgba(148, 163, 184, 0.22);
   border-radius: 999px;
 }
 .scroll-slim::-webkit-scrollbar-track {

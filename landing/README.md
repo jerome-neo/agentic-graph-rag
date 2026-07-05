@@ -30,9 +30,28 @@ npm run dev        # http://localhost:5173
 - **Live backend** — flips the same UI onto the real GraphRAG FastAPI backend:
   typed questions stream over SSE from `POST /query`, and the graph animates
   from the actual events (thoughts, `execute_cypher` calls, results, final
-  answer). Set the backend URL in the header (default `http://localhost:8000`).
+  answer). The backend port is auto-detected (`:8000`, then `:8010`) and
+  remembered; a status dot shows connectivity.
+
+## Full feature surface (mirrors the Streamlit app)
+
+- **Runtime model switcher** (header chip) — provider grid + model list.
+  Live mode reads `GET /llm` (including the models installed on your Ollama
+  server) and applies via `POST /llm`; hosted providers take an API key.
+- **Ingest tab** — drag in CSV/XLSX/JSON/PDF/DOCX/MD/…, pick the pipeline
+  (`auto` / `tabular` / `document`), toggle LLM enrichment, target any graph
+  (or create a new one). Live mode calls `POST /upload` and refreshes the
+  schema; per-file results are shown inline.
+- **Schema tab** — labels with property chips and relationship patterns from
+  `GET /graph-schema/detailed`, with refresh.
+- **Multi-graph** — graph chips populated from `GET /graphs`; queries run
+  against the selected graph.
 
 ## Notes
+
+- Ambient background particles and the decrypting wordmark are adapted from
+  [React Bits](https://reactbits.dev) (MIT) — vendored in `src/bits/` with the
+  `ogl` and `motion` dependencies.
 
 - Dark-OLED premium aesthetic; node/edge states: electric blue = processing,
   emerald = completed path, amber = awaiting human, rose = rejected.
