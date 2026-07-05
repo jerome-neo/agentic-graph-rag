@@ -6,7 +6,9 @@ language. A tool-calling agent inspects the live graph schema, plans and execute
 read-only Cypher, self-corrects on errors, and streams its full reasoning trace —
 grounding every answer in the graph.
 
-<img src="docs/img/graph-rag.png" alt="Architecture Diagram" style="display: block; margin: 0 auto; width: 60%;">
+<img src="docs/img/architecture.png" alt="Architecture: Streamlit Studio and React Agent Console talk HTTP+SSE to the FastAPI backend (agent engine, runtime-switchable LLM layer, ingestion pipelines, summarizing session memory), which runs read-only Cypher against multi-graph FalkorDB and calls one of Ollama / OpenAI / Anthropic / OpenAI-compatible providers." style="display: block; margin: 0 auto; width: 85%;">
+
+<p align="center"><sub>Diagram source: <a href="docs/img/architecture.drawio">docs/img/architecture.drawio</a> — editable in <a href="https://app.diagrams.net">draw.io</a>.</sub></p>
 
 ## Highlights
 
